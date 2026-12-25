@@ -1,0 +1,43 @@
+namespace morhttp.json
+
+fn pretty(s: str) -> str { (format(s, true) ?? std.bytes.Bytes.new()).into_str_lossy() }
+
+fn why(s: str) -> str {
+    try { let _ = parse(s)?; "ok" } catch { Bad { why, at } => Bad { why, at }.describe(s) }
+}
+
+test "formats like Python" {
+    assert pretty(r#"{"b":[1,{}],"a":"\u00e9\u0007\/"}"#) == "{\n    \"a\": \"é\\u0007/\",\n    \"b\": [\n        1,\n        {}\n    ]\n}"
+    assert pretty(" [] ") == "[]"
+    assert pretty("\"\\ud83d\\ude00\"") == "\"😀\""
+    assert pretty(r#""\ud83d x""#) == r#""\ud83d x""#
+}
+
+test "numbers" {
+    let cases: Vec<(str, str)> = [("1.0", "1.0"), ("1e5", "100000.0"), ("1e22", "1e+22"), ("0.00001", "1e-05"), ("-0", "0"), ("-0.0", "-0.0"),
+        ("123456789012345678901234567890", "123456789012345678901234567890"), ("2.50", "2.5"), ("1E400", "Infinity"), ("1e-100", "1e-100")]
+    for c in cases { assert pretty(c.0) == c.1 }
+}
+
+test "sorting keeps repeated keys in order" {
+    assert pretty(r#"{"b":1,"a":2,"b":0,"\u0061a":3}"#) == "{\n    \"a\": 2,\n    \"aa\": 3,\n    \"b\": 1,\n    \"b\": 0\n}"
+}
+
+test "mistakes" {
+    assert why("bad") == "Expecting value: line 1 column 1 (char 0)"
+    assert why("[1,\n2 3]") == "Expecting ',' delimiter: line 2 column 3 (char 6)"
+    assert why("{a:1}") == "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+    assert why("1 2") == "Extra data: line 1 column 3 (char 2)"
+    for s in ["", "[", "[1", "{", "{\"a\"", "{\"a\":", "\"", "\"\\", "\"\\u12", "-", "01", "1.", "tru", "[1,]", "[}", "\"\u{1}\""] { assert why(s) != "ok" }
+}
+
+test "nesting is limited" {
+    let deep = ""
+    for _ in 0..MAX_DEPTH + 1 { deep.push("[") }
+    assert why(deep).starts_with("Nested too deeply")
+}
+
+test "quoting is ASCII" {
+    assert quote("é😀\"\n") == r#""\u00e9\ud83d\ude00\"\n""#
+    assert quote("\u{7f}") == r#""\u007f""#
+}

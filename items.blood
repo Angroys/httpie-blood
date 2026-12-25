@@ -1,0 +1,47 @@
+/// Request items: `name=value` and its relatives.
+namespace morhttp.items
+
+/// Longest first, because the longest separator at the first position wins.
+const SEPARATORS: [str; 10] = [":=@", "==@", ":=", "==", ":@", "=@", ":", ";", "=", "@"]
+
+pub struct Item { pub key: str, pub value: str, pub sep: str, pub orig: str }
+
+fn is_special(b: u8) -> bool { b == ':' || b == ';' || b == '=' || b == '@' }
+
+/// Splits `s` at its first separator. A backslash before a separator character makes it plain text.
+pub fn parse(s: str) -> Option<Item> {
+    let bytes = std.bytes.Bytes.with_capacity(s.len())
+    let plain: Vec<bool> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let escaped = s.byte(at) == '\\' && at + 1 < s.len() && is_special(s.byte(at + 1))
+        if escaped { at += 1 }
+        else if s.byte(at) == '\\' && at + 1 < s.len() {
+            // Any other escape stays as written, both characters.
+            bytes.push_byte('\\')
+            plain.push(false)
+            at += 1
+        }
+        bytes.push_byte(s.byte(at))
+        plain.push(escaped)
+        at += 1
+    }
+    for i in 0..bytes.len() {
+        for sep in SEPARATORS {
+            if !std.bytes.starts_with(bytes.view_of()[i..], sep) { continue }
+            let free = true
+            for k in i..i + sep.len() { if plain[k] { free = false } }
+            if !free { continue }
+            return .Some(Item {
+                key: std.text.from_utf8_lossy(bytes.view_of()[..i])
+                value: std.text.from_utf8_lossy(bytes.view_of()[i + sep.len()..])
+                sep: sep.clone()
+                orig: s.clone()
+            })
+        }
+    }
+    .None
+}
+
+/// Whether the item goes in the body, which makes `POST` the default method.
+pub fn Item.is_data(i: Item) -> bool { !(i.sep.starts_with(":") && !i.sep.starts_with(":=")) && i.sep != ";" && !i.sep.starts_with("==") }

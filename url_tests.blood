@@ -1,0 +1,56 @@
+namespace morhttp.url
+
+fn show(typed: str) -> str {
+    try {
+        let u = parse(expand(typed, "http"), "", false)?
+        "${u.origin()} ${u.target}"
+    } catch { BadUrl { why } => why }
+}
+
+test "shorthand" {
+    assert show("x.y") == "http://x.y /"
+    assert show("://x.y/a") == "http://x.y /a"
+    assert show(":3000/foo") == "http://localhost:3000 /foo"
+    assert show(":") == "http://localhost /"
+    assert show(":/bar") == "http://localhost /bar"
+    assert show("https://X.Y:443/") == "https://x.y /"
+    assert show("localhost:80?a=b") == "http://localhost /?a=b"
+    assert show("[::1]:81/x") == "http://[::1]:81 /x"
+}
+
+test "escaping" {
+    assert show("x.y/a b/é?q=a b&r=é#frag") == "http://x.y /a%20b/%C3%A9?q=a%20b&r=%C3%A9"
+    assert show("x.y/%7euser/%c3%a9/%2f") == "http://x.y /~user/%C3%A9/%2F"
+    assert show("x.y/100%/%41") == "http://x.y /100%25/%2541"
+    assert show("x.y/a\r\nX: 1") == "http://x.y /a%0D%0AX:%201"
+}
+
+test "dots" {
+    assert show("x.y/a/../b/./c") == "http://x.y /b/c"
+    assert show("x.y/../../a/..") == "http://x.y /"
+    assert show("x.y/a/b/.") == "http://x.y /a/b/"
+    assert parse("http://x.y/a/../b", "", true)?.target == "/a/../b"
+}
+
+test "parameters and credentials" {
+    let q = ""
+    push_form(mut q, "a&b c")
+    assert q == "a%26b+c"
+    let u = parse("http://me:p%40@x.y/?z=1", "q=2", false)?
+    assert u.target == "/?z=1&q=2" && (u.user ?? "") == "me:p%40" && u.host == "x.y"
+}
+
+test "refused" {
+    assert show("http://") == "Invalid URL 'http://': No host supplied"
+    for s in ["ftp://x.y", "x.y:99999", "x.y:abc", "[::1", "[zz]", "a b.c", "x.y\r\nA:b", ":@"] { assert !show(s).starts_with("http://") }
+}
+
+test "redirect targets" {
+    let base = parse("http://x.y:81/a/b?c=1", "", false)?
+    assert resolve(base, "/n?u=http://z/") == "http://x.y:81/n?u=http://z/"
+    assert resolve(base, "//z/n") == "http://z/n"
+    assert resolve(base, "https://z/n#f") == "https://z/n"
+    assert resolve(base, "n") == "http://x.y:81/a/n"
+    assert resolve(base, "?d=2") == "http://x.y:81/a/b?d=2"
+    assert resolve(base, "") == "http://x.y:81/a/b?c=1"
+}

@@ -1,0 +1,244 @@
+/// The command line.
+namespace morhttp.options
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+mor-http: a command line HTTP client
+
+usage:
+    mor-http [METHOD] URL [REQUEST_ITEM ...]
+
+METHOD defaults to GET, or to POST when there is data to send.
+URL may leave out http://, and :3000/path means http://localhost:3000/path.
+
+Request items:
+    Name:value      a header; "Name:" removes a default one, "Name;" sends it empty
+    name==value     a URL parameter
+    name=value      a data field (JSON string or form field)
+    name:=json      a JSON value: age:=29 ok:=true list:='[1, 2]'
+    name[a][0]=v    nested JSON; name[]=v appends
+    name@path       a file field, with --form or --multipart; @path sends a file as the body
+    name=@path  name:=@path  name==@path  Name:@path     the same, read from a file
+    A backslash before : ; = or @ keeps it as text.
+
+Body:
+    -j, --json             send JSON (default) and colour the reply as JSON
+    -f, --form             send form fields; with file fields, multipart/form-data
+    --multipart            always send multipart/form-data
+    --boundary TEXT        the multipart boundary
+    --raw TEXT             send this text as the body
+    -I, --ignore-stdin     do not read the body from standard input
+
+Output:
+    -p, --print WHAT       H request headers, B request body, h reply headers, b reply body, m time taken
+    -h, --headers          same as --print=h
+    -b, --body             same as --print=b
+    -m, --meta             same as --print=m
+    -v, --verbose          same as --all --print=BHbh; -vv adds m
+    -q, --quiet            print nothing but errors and warnings; -qq only errors
+    --all                  show redirects as well as the final reply
+    --pretty WHICH         all, colors, format or none
+    --unsorted, --sorted   keep the order of headers and JSON keys, or sort them (default)
+
+Request:
+    -a, --auth USER:PASS   credentials, or the token with -A bearer
+    -A, --auth-type TYPE   basic (default) or bearer
+    -F, --follow           follow redirects
+    --max-redirects N      give up after N replies (default 30)
+    --timeout SECONDS      limit for connecting and for each wait for data (default none)
+    --check-status         exit with 3, 4 or 5 on a 3xx, 4xx or 5xx reply
+    --offline              build and print the request without sending it
+    --path-as-is           keep /../ and /./ in the URL
+    --verify FILE          trust the certificates in this PEM file instead of the system's
+    --default-scheme NAME  http (default) or https
+
+    --help, --version
+"""
+
+pub struct Options {
+    pub json: bool = false
+    pub form: bool = false
+    pub multipart: bool = false
+    pub boundary: str = ""
+    pub raw: Option<str> = .None
+    pub ignore_stdin: bool = false
+    pub print: Option<str> = .None
+    pub verbose: u64 = 0
+    pub quiet: u64 = 0
+    pub all: bool = false
+    pub pretty: Option<str> = .None
+    pub sort: bool = true
+    pub auth: Option<str> = .None
+    pub auth_type: str = "basic"
+    pub follow: bool = false
+    pub max_redirects: u64 = 30
+    /// As typed, for the error message.
+    pub timeout: str = "0"
+    pub timeout_ns: u64 = 0
+    pub check_status: bool = false
+    pub offline: bool = false
+    pub path_as_is: bool = false
+    pub verify: str = ""
+    pub scheme: str = "http"
+    pub help: bool = false
+    pub version: bool = false
+    pub method: str = ""
+    pub url: str = ""
+    pub items: Vec<morhttp.items.Item> = []
+}
+
+/// A mistake on the command line.
+pub struct Usage { pub why: str }
+
+/// Long name, short letter or 0, and whether it takes a value.
+struct Known { name: str, short: u8, value: bool }
+
+const KNOWN: [Known; 30] = [
+    Known { name: "json", short: 'j', value: false }, Known { name: "form", short: 'f', value: false },
+    Known { name: "multipart", short: 0, value: false }, Known { name: "boundary", short: 0, value: true },
+    Known { name: "raw", short: 0, value: true }, Known { name: "ignore-stdin", short: 'I', value: false },
+    Known { name: "print", short: 'p', value: true }, Known { name: "headers", short: 'h', value: false },
+    Known { name: "body", short: 'b', value: false }, Known { name: "meta", short: 'm', value: false },
+    Known { name: "verbose", short: 'v', value: false }, Known { name: "quiet", short: 'q', value: false },
+    Known { name: "all", short: 0, value: false }, Known { name: "pretty", short: 0, value: true },
+    Known { name: "unsorted", short: 0, value: false }, Known { name: "sorted", short: 0, value: false },
+    Known { name: "auth", short: 'a', value: true }, Known { name: "auth-type", short: 'A', value: true },
+    Known { name: "follow", short: 'F', value: false }, Known { name: "max-redirects", short: 0, value: true },
+    Known { name: "timeout", short: 0, value: true }, Known { name: "check-status", short: 0, value: false },
+    Known { name: "offline", short: 0, value: false }, Known { name: "path-as-is", short: 0, value: false },
+    Known { name: "verify", short: 0, value: true }, Known { name: "default-scheme", short: 0, value: true },
+    Known { name: "style", short: 's', value: true }, Known { name: "help", short: 0, value: false },
+    Known { name: "version", short: 0, value: false },
+    Known { name: "stream", short: 'S', value: false },
+]
+
+fn choice(name: str, value: str, allowed: Vec<str>) -> str fails { Usage } {
+    if allowed.contains(value) { return value.clone() }
+    fail Usage { why: "argument --$name: invalid choice: '$value' (choose from '${std.text.join(allowed, "', '")}')" }
+}
+
+fn Options.apply(mut o: Options, name: str, value: str) fails { Usage } {
+    match name {
+        "json" => { o.json = true; o.form = false; o.multipart = false }
+        "form" => { o.form = true; o.json = false; o.multipart = false }
+        "multipart" => { o.form = true; o.multipart = true; o.json = false }
+        "boundary" => o.boundary = value.clone()
+        "raw" => o.raw = .Some(value.clone())
+        "ignore-stdin" => o.ignore_stdin = true
+        "print" => {
+            for i in 0..value.len() {
+                if !"HBhbm".contains(std.text.from_utf8_lossy(std.bytes.of_str(value).view_of()[i..i + 1])) { fail Usage { why: "Unknown output options: --print=$value" } }
+            }
+            o.print = .Some(value.clone())
+        }
+        "headers" => o.print = .Some("h")
+        "body" => o.print = .Some("b")
+        "meta" => o.print = .Some("m")
+        "verbose" => { o.verbose += 1; o.all = true }
+        "quiet" => o.quiet += 1
+        "all" => o.all = true
+        "pretty" => o.pretty = .Some(choice(name, value, ["all", "colors", "format", "none"])?)
+        "unsorted" => o.sort = false
+        "sorted" => o.sort = true
+        "auth" => o.auth = .Some(value.clone())
+        "auth-type" => o.auth_type = choice(name, value, ["basic", "bearer"])?
+        "follow" => o.follow = true
+        "max-redirects" => o.max_redirects = std.num.parse_u64(value) ?? fail Usage { why: "argument --max-redirects: invalid int value: '$value'" }
+        "timeout" => {
+            let seconds = std.num.parse_f64(value) ?? -1.0
+            if !(seconds >= 0.0 && seconds < 1e9) { fail Usage { why: "argument --timeout: invalid float value: '$value'" } }
+            o.timeout = value.clone()
+            o.timeout_ns = (seconds * 1e9).to_u64()
+        }
+        "check-status" => o.check_status = true
+        "offline" => o.offline = true
+        "path-as-is" => o.path_as_is = true
+        "verify" => {
+            if value == "no" || value == "false" { fail Usage { why: "argument --verify: certificates are always checked; give a PEM file to trust" } }
+            o.verify = if value == "yes" || value == "true" { "" } else { value.clone() }
+        }
+        "default-scheme" => o.scheme = choice(name, value, ["http", "https"])?
+        "style" => { let _ = choice(name, value, ["auto"])? }
+        "help" => o.help = true
+        "version" => o.version = true
+        _ => fail Usage { why: "--$name is not supported" }
+    }
+}
+
+fn is_letters(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i) | 32
+        if b < 'a' || b > 'z' { return false }
+    }
+    s.len() > 0
+}
+
+fn is_flag(arg: str) -> bool { arg.len() > 1 && arg.byte(0) == '-' }
+
+fn upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() { out.push_byte(s.byte(i) & 0xdf) }
+    out
+}
+
+/// Whether there is a body from standard input is only known later, so the method may stay empty.
+pub fn parse(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    let only_words = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if only_words || !is_flag(arg) { rest.push(arg); continue }
+        if arg == "--" { only_words = true; continue }
+        if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            let name = arg[2..eq].clone()
+            let known = false
+            for k in KNOWN {
+                if k.name != name { continue }
+                known = true
+                if !k.value {
+                    if eq < arg.len() { fail Usage { why: "argument --$name: ignored explicit argument '${arg[eq + 1..].clone()}'" } }
+                    o.apply(name, "")?
+                } else if eq < arg.len() { o.apply(name, arg[eq + 1..].clone())? }
+                else if i < args.len() { o.apply(name, args[i])?; i += 1 }
+                else { fail Usage { why: "argument --$name: expected one argument" } }
+            }
+            if !known { fail Usage { why: "unrecognized arguments: $arg" } }
+            continue
+        }
+        // Short options may be joined, and the last may have its value attached.
+        let at: u64 = 1
+        while at < arg.len() {
+            let known = false
+            for k in KNOWN {
+                if k.short == 0 || k.short != arg.byte(at) { continue }
+                known = true
+                if !k.value { o.apply(k.name, "")?; at += 1; break }
+                if at + 1 < arg.len() {
+                    let from = if arg.byte(at + 1) == '=' { at + 2 } else { at + 1 }
+                    o.apply(k.name, arg[from..].clone())?
+                } else if i < args.len() { o.apply(k.name, args[i])?; i += 1 }
+                else { fail Usage { why: "argument --${k.name}: expected one argument" } }
+                at = arg.len()
+                break
+            }
+            if !known { fail Usage { why: "unrecognized arguments: $arg" } }
+        }
+    }
+    if o.help || o.version { return o }
+    if rest.len() == 0 { fail Usage { why: "the following arguments are required: URL" } }
+    let first: u64 = 1
+    if rest.len() > 1 && is_letters(rest[0]) {
+        o.method = upper(rest[0])
+        first = 2
+    }
+    o.url = rest[first - 1].clone()
+    for k in first..rest.len() {
+        o.items.push(morhttp.items.parse(rest[k]) ?? fail Usage { why: "argument REQUEST_ITEM: '${rest[k]}' is not a valid value" })
+    }
+    o
+}

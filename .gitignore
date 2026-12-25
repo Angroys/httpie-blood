@@ -1,0 +1,9 @@
+/mor-http
+/.blood/
+/build/
+*.db
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

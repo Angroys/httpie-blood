@@ -1,0 +1,182 @@
+/// URLs: shorthand, escaping and redirect targets.
+namespace morhttp.url
+
+pub struct Url {
+    pub https: bool
+    /// Without the brackets of an IPv6 address.
+    pub host: str
+    pub port: u64
+    /// `user:password`, still escaped, if the URL has one.
+    pub user: Option<str> = .None
+    /// Path and query, escaped, as they go in the request line.
+    pub target: str
+}
+
+pub struct BadUrl { pub why: str }
+
+pub fn Url.scheme(u: Url) -> str { if u.https { "https" } else { "http" } }
+
+/// The `Host` header: the port is left out when it is the scheme's own.
+pub fn Url.authority(u: Url) -> str {
+    let host = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    if u.port == (if u.https { 443 } else { 80 }) { host } else { "$host:${u.port}" }
+}
+
+pub fn Url.origin(u: Url) -> str { "${u.scheme()}://${u.authority()}" }
+
+pub fn Url.path(u: Url) -> str { u.target[..u.target.find("?") ?? u.target.len()].clone() }
+
+pub fn first(s: str, needle: str) -> Option<u64> {
+    let at: Option<u64> = try s.find(needle)
+    at
+}
+
+pub fn last(s: str, needle: str) -> Option<u64> {
+    let at: Option<u64> = try s.rfind(needle)
+    at
+}
+
+fn is_unreserved(b: u8) -> bool {
+    let low = b | 32
+    (low >= 'a' && low <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Allowed as it is in a path; a query may also hold `?`.
+fn is_path_byte(b: u8) -> bool {
+    is_unreserved(b) || b == '/' || b == ':' || b == '@' || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+}
+
+fn push_percent(mut out: str, b: u8) {
+    out.push("%")
+    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+}
+
+/// `application/x-www-form-urlencoded` text: a space becomes `+`.
+pub fn push_form(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_unreserved(b) { out.push_byte(b) } else if b == ' ' { out.push("+") } else { push_percent(mut out, b) }
+    }
+}
+
+fn escaped_byte(s: str, at: u64) -> Option<u8> {
+    if s.byte(at) != '%' || at + 2 >= s.len() { return .None }
+    let high = std.enc.hex_nibble(s.byte(at + 1)) ?? return .None
+    let low = std.enc.hex_nibble(s.byte(at + 2)) ?? return .None
+    .Some(high * 16 + low)
+}
+
+/// Escapes what a URL may not hold. If any `%` is not an escape, they are all taken as text.
+fn escape(s: str, query: bool) -> str {
+    let valid = true
+    for i in 0..s.len() { if s.byte(i) == '%' && escaped_byte(s, i) is .None { valid = false } }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if valid && escaped_byte(s, at) is .Some(e) {
+            if is_unreserved(e) { out.push_byte(e) } else { push_percent(mut out, e) }
+            at += 3
+            continue
+        }
+        if is_path_byte(b) || (query && b == '?') { out.push_byte(b) } else { push_percent(mut out, b) }
+        at += 1
+    }
+    out
+}
+
+/// Resolves `.` and `..` in a path that starts with `/`.
+fn remove_dots(path: str) -> str {
+    let kept: Vec<str> = []
+    let final = ""
+    let tail = path[1..].clone()
+    for part in tail.split("/") {
+        final = part.clone()
+        if part == "." { continue }
+        if part == ".." { if kept.len() > 0 { kept.truncate(kept.len() - 1) } } else { kept.push(part.clone()) }
+    }
+    if final == "." || final == ".." { kept.push("") }
+    "/${std.text.join(kept, "/")}"
+}
+
+/// Adds the scheme and `localhost` that the command line lets one leave out.
+pub fn expand(typed: str, scheme: str) -> str {
+    let s = if typed.starts_with("://") { typed[3..].clone() } else { typed.clone() }
+    if first(s, "://") is .Some(at) {
+        let named = at > 0
+        for i in 0..at { if !is_unreserved(s.byte(i)) && s.byte(i) != '+' { named = false } }
+        if named { return s }
+    }
+    if s.starts_with(":") && !s.starts_with("::") {
+        let at: u64 = 1
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+        if at == s.len() || s.byte(at) == '/' {
+            let port: view str = s[1..at]
+            return if port.len() > 0 { "$scheme://localhost:$port${s[at..].clone()}" } else { "$scheme://localhost${s[at..].clone()}" }
+        }
+    }
+    "$scheme://$s"
+}
+
+/// Parses a full URL. `params` are added to its query already escaped.
+pub fn parse(full: str, params: str, keep_dots: bool) -> Url fails { BadUrl } {
+    let colon = full.find("://") ?? fail BadUrl { why: "Invalid URL '$full': No scheme supplied" }
+    let scheme = std.text.lower(full[..colon].clone())
+    if scheme != "http" && scheme != "https" { fail BadUrl { why: "No connection adapters were found for '$full'" } }
+    let rest = full[colon + 3..].clone()
+    let hash = rest.find("#") ?? rest.len()
+    rest = rest[..hash].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '\\' { end += 1 }
+    let authority = rest[..end].clone()
+    let user: Option<str> = .None
+    if last(authority, "@") is .Some(at) {
+        user = .Some(authority[..at].clone())
+        authority = authority[at + 1..].clone()
+    }
+    let https = scheme == "https"
+    let port: u64 = if https { 443 } else { 80 }
+    let host = authority.clone()
+    let port_at = authority.rfind(":") ?? authority.len()
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? fail BadUrl { why: "Failed to parse: $full" }
+        host = authority[1..close].clone()
+        if close + 1 != authority.len() && port_at != close + 1 { fail BadUrl { why: "Failed to parse: $full" } }
+        if port_at <= close { port_at = authority.len() }
+        if (std.sys.IpAddr.parse(host) ?? fail BadUrl { why: "Failed to parse: $full" }) is .V4(_) { fail BadUrl { why: "Failed to parse: $full" } }
+    } else {
+        host = authority[..port_at].clone()
+        if host.len() == 0 { fail BadUrl { why: "Invalid URL '$full': No host supplied" } }
+        host = std.url.domain_to_ascii(host) ?? fail BadUrl { why: "Invalid URL '$full': the host name is not valid" }
+        for i in 0..host.len() { if !is_unreserved(host.byte(i)) { fail BadUrl { why: "Invalid URL '$full': the host name is not valid" } } }
+    }
+    if port_at + 1 < authority.len() {
+        port = std.num.parse_u64(authority[port_at + 1..].clone()) ?? 0
+        if port == 0 || port > 65535 { fail BadUrl { why: "Failed to parse: $full" } }
+    }
+    let question = rest.find("?") ?? rest.len()
+    let path = escape(rest[end..question].clone(), false)
+    if !path.starts_with("/") { path = "/$path" }
+    if !keep_dots { path = remove_dots(path) }
+    let query = if question < rest.len() { escape(rest[question + 1..].clone(), true) } else { "" }
+    if query.len() > 0 && params.len() > 0 { query.push("&") }
+    query.push(params)
+    Url { https, host, port, user, target: if query.len() > 0 { "$path?$query" } else { path } }
+}
+
+/// The full URL that `location` means when `base` sent it.
+pub fn resolve(base: Url, location: str) -> str {
+    let to = location[..location.find("#") ?? location.len()].clone()
+    if to.starts_with("//") { return "${base.scheme()}:$to" }
+    if first(to, "://") is .Some(at) {
+        let slash = to.find("/") ?? at
+        if slash > at && at > 0 { return to }
+    }
+    if to.len() == 0 { return "${base.origin()}${base.target}" }
+    if to.starts_with("/") { return "${base.origin()}$to" }
+    let path = base.path()
+    if to.starts_with("?") { return "${base.origin()}$path$to" }
+    let dir = path[..(path.rfind("/") ?? 0) + 1].clone()
+    "${base.origin()}$dir$to"
+}
