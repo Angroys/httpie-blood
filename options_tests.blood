@@ -1,0 +1,36 @@
+namespace morhttp.options
+
+fn why(args: Vec<str>) -> str { try { let _ = parse(args)?; "ok" } catch { Usage { why } => why } }
+
+test "method, URL and items" {
+    let o = parse(["x.y"])?
+    assert o.method == "" && o.url == "x.y" && o.items.len() == 0
+    let p = parse(["put", "x.y", "a=1"])?
+    assert p.method == "PUT" && p.url == "x.y" && p.items.len() == 1
+    let q = parse(["x.y", "a=1", "b=2"])?
+    assert q.method == "" && q.url == "x.y" && q.items.len() == 2
+}
+
+test "options mix with words" {
+    let o = parse(["-vvf", "POST", "--auth=u:p", "x.y", "-pHB", "--timeout", "1.5", "a=1", "-Abearer"])?
+    assert o.verbose == 2 && o.all && o.form && !o.json
+    assert (o.auth ?? "") == "u:p" && (o.print ?? "") == "HB" && o.auth_type == "bearer"
+    assert o.timeout_ns == 1_500_000_000
+    assert parse(["--", "x.y", "-a=1"])?.items[0].key == "-a"
+    assert (parse(["-h", "-b", "x.y"])?.print ?? "") == "b"
+}
+
+test "mistakes" {
+    assert why([]) == "the following arguments are required: URL"
+    assert why(["--bogus", "x"]) == "unrecognized arguments: --bogus"
+    assert why(["x", "-a"]) == "argument --auth: expected one argument"
+    assert why(["x.y", "foo"]) == "argument REQUEST_ITEM: 'foo' is not a valid value"
+    assert why(["x", "--print=Z"]) == "Unknown output options: --print=Z"
+    assert why(["x", "--print=é"]) == "Unknown output options: --print=é"
+    assert why(["x", "--timeout=abc"]) == "argument --timeout: invalid float value: 'abc'"
+    assert why(["x", "--timeout=nan"]) == "argument --timeout: invalid float value: 'nan'"
+    assert why(["x", "--pretty=x"]) == "argument --pretty: invalid choice: 'x' (choose from 'all', 'colors', 'format', 'none')"
+    assert why(["x", "--json=1"]) == "argument --json: ignored explicit argument '1'"
+    assert why(["x", "--verify=no"]).contains("always checked")
+    assert why(["x", "--stream"]) == "--stream is not supported"
+}

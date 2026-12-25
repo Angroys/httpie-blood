@@ -1,0 +1,33 @@
+namespace morhttp.items
+
+fn show(s: str) -> str { if parse(s) is .Some(i) { "${i.key}|${i.sep}|${i.value}" } else { "none" } }
+
+test "separators" {
+    assert show("a=1") == "a|=|1"
+    assert show("a:=[1]") == "a|:=|[1]"
+    assert show("a==b=c") == "a|==|b=c"
+    assert show("X-A:b:c") == "X-A|:|b:c"
+    assert show("X;") == "X|;|"
+    assert show("f@~/x.txt") == "f|@|~/x.txt"
+    assert show("a=@f") == "a|=@|f"
+    assert show("a:=@f") == "a|:=@|f"
+    assert show("q==@f") == "q|==@|f"
+    assert show("H:@f") == "H|:@|f"
+    assert show("é=ü") == "é|=|ü"
+    assert show("=x") == "|=|x"
+    assert show("foo") == "none"
+    assert show("") == "none"
+}
+
+test "escapes" {
+    assert show(r"a\=b=1") == "a=b|=|1"
+    assert show(r"a\:=1") == "a:|=|1"
+    assert show(r"a\\=1") == r"a\\|=|1"
+    assert show(r"a\n=\=") == r"a\n|=|="
+    assert show(r"a\=") == "none"
+}
+
+test "data items" {
+    for s in ["a=1", "a:=1", "a@f", "a=@f", "a:=@f"] { assert (parse(s) is .Some(i) && i.is_data()) }
+    for s in ["a:1", "a;", "a==1", "a==@f", "a:@f"] { assert !(parse(s) is .Some(i) && i.is_data()) }
+}

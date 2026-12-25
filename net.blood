@@ -1,0 +1,229 @@
+/// One request and its reply over TCP or TLS.
+namespace morhttp.net
+
+const CHUNK: u64 = 65536
+
+pub struct Failed { pub why: str, pub timed_out: bool }
+
+/// A reply up to the end of its headers.
+pub struct Reply {
+    pub status: u64
+    pub reason: str
+    pub version: str
+    /// Repeated headers are next to each other, and cookies come last, as the original prints them.
+    pub fields: Vec<morhttp.request.Field>
+    pub elapsed_ns: u64
+}
+
+@derive(Copy)
+enum Rest { Nothing, Sized { left: u64 }, Chunked, UntilClose }
+
+pub struct Connection {
+    sock: http.Socket
+    /// Received bytes that are not used yet start at `at`.
+    rx: std.bytes.Bytes
+    at: u64
+    rest: Rest
+    chunks: http.ChunkedDecoder
+    timeout_ns: u64
+}
+
+fn deadline(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ns == 0 { std.u64.MAX } else { std.sys.Clock.now() + timeout_ns }
+}
+
+fn io_failed(e: std.sys.IoError) -> Failed {
+    Failed { why: "ConnectionError: ${e.kind.message()}", timed_out: e.kind is .TimedOut }
+}
+
+fn tls_failed(e: tls.Error) -> Failed {
+    let why = match e {
+        tls.Error.Cert { fault, .. } => "the server's certificate was refused: $fault"
+        tls.Error.Io { fault } => return io_failed(fault)
+        other => "$other"
+    }
+    Failed { why: "SSLError: $why", timed_out: false }
+}
+
+/// Addresses to try, in order.
+fn lookup(host: str) -> Vec<str> needs { std.sys.Dns } fails { Failed } {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if literal is .Some(_) { return [host.clone()] }
+    let found = try { std.sys.Dns.resolve(host)? } catch { _ => fail Failed { why: "Couldn't resolve the host name '$host'. Please check the URL and try again.", timed_out: false } }
+    if found.len() == 0 { fail Failed { why: "Couldn't resolve the host name '$host'. Please check the URL and try again.", timed_out: false } }
+    found
+}
+
+fn dial(url: morhttp.url.Url, timeout_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Failed } {
+    let limit: Option<std.os.Timespec> = if timeout_ns == 0 { .None } else {
+        .Some(std.os.Timespec { sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() })
+    }
+    let last = Failed { why: "ConnectionError: no usable address", timed_out: false }
+    for text in lookup(url.host)? {
+        let ip = std.sys.IpAddr.parse(text) ?? continue
+        let fd = try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, url.port.to_u16()), limit)? } catch {
+            e => {
+                last = io_failed(e)
+                last.why = "${last.why} (${url.authority()})"
+                continue
+            }
+        }
+        return move fd
+    }
+    fail last
+}
+
+fn trust(pem: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Failed } {
+    if pem.len() == 0 {
+        return try { tls.TrustStore.system()? } catch { e => fail tls_failed(e) }
+    }
+    let data = try { std.sys.Fs.read(pem)? } catch { e => fail Failed { why: "--verify: ${e.kind.message()}: '$pem'", timed_out: false } }
+    try { tls.TrustStore.from_pem(data)? } catch { e => fail tls_failed(e) }
+}
+
+/// Connects. `pem` names a file of certificates to trust instead of the system's.
+pub fn open(url: morhttp.url.Url, timeout_ns: u64, pem: str) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { Failed } {
+    if !url.https {
+        let fd = dial(url, timeout_ns)?
+        let sock = try { http.Socket.from_fd(move fd)? } catch { e => fail io_failed(e) }
+        return wrap(move sock, timeout_ns)
+    }
+    let roots = trust(pem)?
+    let name = tls.ServerName.parse(url.host) ?? fail Failed { why: "SSLError: '${url.host}' cannot be checked against a certificate", timed_out: false }
+    let noise: Vec<u8> = std.sys.Random.bytes(32) ?? fail Failed { why: "The system gave no random numbers.", timed_out: false }
+    let config = tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
+    let fd = dial(url, timeout_ns)?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { let _ = try std.sys.Net.close(move fd); fail io_failed(e) } }
+    let shake = tls.io.Handshake.client_manual(move config, move fd, tls.array32(noise), std.sys.Clock.wall())
+    let sock = try { http.Socket.handshake(move shake, deadline(timeout_ns))? } catch {
+        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
+        e => fail tls_failed(e)
+    }
+    wrap(move sock, timeout_ns)
+}
+
+fn wrap(move sock: http.Socket, timeout_ns: u64) -> Connection {
+    Connection { sock: move sock, rx: std.bytes.Bytes.new(), at: 0, rest: .Nothing, chunks: http.ChunkedDecoder.new(), timeout_ns }
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Connection { sock, .. } = move c
+    sock.close_before(std.sys.Clock.now() + 200_000_000)
+}
+
+/// Receives more bytes. Returns 0 when the server has closed the connection.
+fn Connection.fill(mut c: Connection) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    try { c.sock.read(mut c.rx, CHUNK, deadline(c.timeout_ns))? } catch {
+        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
+        e => fail tls_failed(e)
+    }
+}
+
+fn arrange(head: str) -> Vec<morhttp.request.Field> {
+    let all: Vec<morhttp.request.Field> = []
+    let cookies: Vec<morhttp.request.Field> = []
+    let lines: Vec<str> = []
+    for l in head.split("\r\n") { lines.push(l.clone()) }
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = lines[i][..colon].clone()
+        let field = morhttp.request.Field { name: name.clone(), value: std.text.trim(lines[i][colon + 1..].clone()) }
+        if morhttp.request.same_name(name, "Set-Cookie") { cookies.push(field); continue }
+        let at = all.len()
+        for k in 0..all.len() { if morhttp.request.same_name(all[k].name, name) { at = k + 1 } }
+        let _ = try all.insert(at, field)
+    }
+    for c in cookies { all.push(c.clone()) }
+    all
+}
+
+/// Sends the request and reads the headers of the final reply.
+pub fn Connection.exchange(mut c: Connection, r: morhttp.request.Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let started = std.sys.Clock.now()
+    let wire = r.wire()
+    try { c.sock.write_all(wire.view_of(), deadline(c.timeout_ns))? } catch {
+        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
+        e => fail tls_failed(e)
+    }
+    let scanned: u64 = 0
+    while true {
+        let found: Option<u64> = try http.scan_head(c.rx.view_of(), mut scanned)
+        if found is .None {
+            if c.rx.len() > http.MAX_REPLY_HEAD { fail Failed { why: "ConnectionError: the reply's headers are too long", timed_out: false } }
+            if c.fill()? == 0 { fail Failed { why: "ConnectionError: Remote end closed connection without response", timed_out: false } }
+            continue
+        }
+        let head = http.parse_reply_head(c.rx.view_of(), r.method == "HEAD") ?? fail Failed { why: "ConnectionError: the reply is not valid HTTP", timed_out: false }
+        let status = head.status.to_u64()
+        if status >= 100 && status < 200 && status != 101 {
+            // An interim reply: the real one follows.
+            let left = std.bytes.Bytes.new()
+            left.push_bytes(c.rx.view_of()[head.body_start..])
+            c.rx = left
+            scanned = 0
+            continue
+        }
+        let text = std.text.from_utf8_lossy(c.rx.view_of()[..head.body_start])
+        let line = text[..text.find("\r\n") ?? text.len()].clone()
+        c.at = head.body_start
+        c.rest = match head.framing {
+            .Empty => .Nothing
+            .Chunked => .Chunked
+            .Sized { len } => if len == 0 { .Nothing } else { .Sized { left: len } }
+            .UntilClose => .UntilClose
+        }
+        return Reply {
+            status
+            reason: if line.len() > 13 { line[13..].clone() } else { "" }
+            version: if head.minor == 0 { "1.0" } else { "1.1" }
+            fields: arrange(text)
+            elapsed_ns: std.sys.Clock.now() - started
+        }
+    }
+    fail Failed { why: "ConnectionError", timed_out: false }
+}
+
+/// Adds the next part of the body to `out`. Returns false once there is no more.
+pub fn Connection.read_body(mut c: Connection, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    if c.rest is .Nothing { return false }
+    if c.at >= c.rx.len() {
+        c.rx.clear()
+        c.at = 0
+        if c.fill()? == 0 { return c.ended()? }
+    }
+    let have = c.rx.len() - c.at
+    match c.rest {
+        .Sized { left } => {
+            let take = std.num.min(left, have)
+            out.push_bytes(c.rx.view_of()[c.at..c.at + take])
+            c.at += take
+            c.rest = if take == left { .Nothing } else { .Sized { left: left - take } }
+        }
+        .UntilClose => {
+            out.push_bytes(c.rx.view_of()[c.at..])
+            c.at = c.rx.len()
+        }
+        .Chunked => {
+            let used = c.chunks.feed(c.rx.view_of()[c.at..], mut out) ?? fail Failed { why: "ChunkedEncodingError: the reply's chunks are not valid", timed_out: false }
+            c.at += used
+            if c.chunks.is_done() { c.rest = .Nothing; return false }
+            if c.at < c.rx.len() {
+                // An unfinished size line has to be read again with what follows it.
+                let left = std.bytes.Bytes.new()
+                left.push_bytes(c.rx.view_of()[c.at..])
+                c.rx = left
+                c.at = 0
+                if c.fill()? == 0 { return c.ended()? }
+            }
+        }
+        .Nothing => {}
+    }
+    !(c.rest is .Nothing)
+}
+
+/// The server closed the connection; that is only an end if no length was promised.
+fn Connection.ended(mut c: Connection) -> bool fails { Failed } {
+    if c.rest is .UntilClose { c.rest = .Nothing; return false }
+    fail Failed { why: "ChunkedEncodingError: Connection broken: the reply's body is incomplete", timed_out: false }
+}

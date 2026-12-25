@@ -1,0 +1,352 @@
+/// JSON kept as text: numbers of any size survive, and formatting only moves and re-escapes bytes.
+namespace morhttp.json
+
+pub const MAX_DEPTH: u64 = 900
+
+/// One value or object key. Containers are followed by their contents; `next` skips past them.
+@derive(Copy)
+pub struct Node {
+    /// `{`, `[`, `"`, `0` for an integer, `.` for a float, or `t` for `true`, `false` and `null`.
+    pub kind: u8
+    pub from: u64
+    pub end: u64
+    pub next: u64
+}
+
+pub struct Bad { pub why: str, pub at: u64 }
+
+/// The message Python's `json` module gives for the same mistake.
+pub fn Bad.describe(b: Bad, src: [u8]) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    let chars: u64 = 0
+    for i in 0..std.num.min(b.at, src.len()) {
+        if (src[i] & 0xc0) != 0x80 { chars += 1 }
+        if src[i] == '\n' { line += 1; start = chars }
+    }
+    "${b.why}: line $line column ${chars - start + 1} (char $chars)"
+}
+
+fn skip_space(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && (src[at] == ' ' || src[at] == '\n' || src[at] == '\r' || src[at] == '\t') { at += 1 }
+    at
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+fn digits(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && is_digit(src[at]) { at += 1 }
+    at
+}
+
+fn string_end(src: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from + 1
+    while at < src.len() {
+        let b = src[at]
+        if b == '"' { return at + 1 }
+        if b < 0x20 { fail Bad { why: "Invalid control character at", at } }
+        if b == '\\' {
+            if at + 1 >= src.len() { break }
+            let e = src[at + 1]
+            if e == 'u' {
+                for i in at + 2..at + 6 {
+                    if i >= src.len() || !is_hex(src[i]) { fail Bad { why: "Invalid \\uXXXX escape", at: at + 1 } }
+                }
+                at += 6
+            } else if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                at += 2
+            } else { fail Bad { why: "Invalid \\escape", at } }
+        } else { at += 1 }
+    }
+    fail Bad { why: "Unterminated string starting at", at: from }
+}
+
+fn word_at(src: [u8], at: u64, word: str) -> bool { std.bytes.starts_with(src[at..], word) }
+
+/// A number, `true`, `false` or `null`.
+fn scalar(src: [u8], from: u64) -> Node fails { Bad } {
+    for word in ["true", "false", "null"] {
+        if word_at(src, from, word) { return Node { kind: 't', from, end: from + word.len(), next: 0 } }
+    }
+    let at = if src[from] == '-' { from + 1 } else { from }
+    if at >= src.len() || !is_digit(src[at]) { fail Bad { why: "Expecting value", at: from } }
+    at = if src[at] == '0' { at + 1 } else { digits(src, at) }
+    let kind: u8 = '0'
+    if at + 1 < src.len() && src[at] == '.' && is_digit(src[at + 1]) {
+        kind = '.'
+        at = digits(src, at + 1)
+    }
+    if at < src.len() && (src[at] == 'e' || src[at] == 'E') {
+        let e = at + 1
+        if e < src.len() && (src[e] == '+' || src[e] == '-') { e += 1 }
+        if e < src.len() && is_digit(src[e]) {
+            kind = '.'
+            at = digits(src, e)
+        }
+    }
+    Node { kind, from, end: at, next: 0 }
+}
+
+/// Adds the key at `from` and returns where its value starts.
+fn key(src: [u8], from: u64, mut nodes: Vec<Node>) -> u64 fails { Bad } {
+    let at = skip_space(src, from)
+    if at >= src.len() || src[at] != '"' {
+        fail Bad { why: "Expecting property name enclosed in double quotes", at }
+    }
+    let end = string_end(src, at)?
+    nodes.push(Node { kind: '"', from: at, end, next: nodes.len() + 1 })
+    let colon = skip_space(src, end)
+    if colon >= src.len() || src[colon] != ':' { fail Bad { why: "Expecting ':' delimiter", at: colon } }
+    colon + 1
+}
+
+pub fn parse(src: [u8]) -> Vec<Node> fails { Bad } {
+    let nodes: Vec<Node> = Vec.with_capacity(src.len() / 12 + 4)
+    let open: Vec<u64> = []
+    let at: u64 = 0
+    while true {
+        at = skip_space(src, at)
+        if at >= src.len() { fail Bad { why: "Expecting value", at } }
+        let b = src[at]
+        if b == '{' || b == '[' {
+            if open.len() >= MAX_DEPTH { fail Bad { why: "Nested too deeply", at } }
+            open.push(nodes.len())
+            nodes.push(Node { kind: b, from: at, end: 0, next: 0 })
+            at = skip_space(src, at + 1)
+            let close: u8 = if b == '{' { '}' } else { ']' }
+            if at >= src.len() || src[at] != close {
+                if b == '{' { at = key(src, at, mut nodes)? }
+                continue
+            }
+        } else if b == '"' {
+            let end = string_end(src, at)?
+            nodes.push(Node { kind: b, from: at, end, next: nodes.len() + 1 })
+            at = end
+        } else {
+            let n = scalar(src, at)?
+            n.next = nodes.len() + 1
+            nodes.push(n)
+            at = n.end
+        }
+        // A value just ended: close containers until another value is due.
+        while true {
+            at = skip_space(src, at)
+            if open.len() == 0 {
+                if at < src.len() { fail Bad { why: "Extra data", at } }
+                return nodes
+            }
+            let top = open[open.len() - 1]
+            let object = nodes[top].kind == '{'
+            let close: u8 = if object { '}' } else { ']' }
+            if at < src.len() && src[at] == ',' {
+                at += 1
+                if object { at = key(src, at, mut nodes)? }
+                break
+            }
+            if at >= src.len() || src[at] != close { fail Bad { why: "Expecting ',' delimiter", at } }
+            at += 1
+            let n = nodes[top]
+            n.end = at
+            n.next = nodes.len()
+            nodes[top] = n
+            open.truncate(open.len() - 1)
+        }
+    }
+    nodes
+}
+
+fn hex4(src: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in at..at + 4 { v = v * 16 + (std.enc.hex_nibble(src[i]) ?? 0).to_u32() }
+    v
+}
+
+fn push_unicode_escape(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, .Lower)
+}
+
+fn push_escaped(mut out: std.bytes.Bytes, c: u32, ascii: bool) {
+    if c == '"' { out.push_str("\\\"") }
+    else if c == '\\' { out.push_str("\\\\") }
+    else if c == '\n' { out.push_str("\\n") }
+    else if c == '\r' { out.push_str("\\r") }
+    else if c == '\t' { out.push_str("\\t") }
+    else if c == 8 { out.push_str("\\b") }
+    else if c == 12 { out.push_str("\\f") }
+    else if c < 0x20 || (ascii && c > 0x7e && c < 0x10000) { push_unicode_escape(mut out, c) }
+    else if ascii && c >= 0x10000 {
+        push_unicode_escape(mut out, 0xd800 + ((c - 0x10000) >> 10))
+        push_unicode_escape(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff))
+    }
+    else { let _ = out.push_scalar(c) }
+}
+
+/// The scalar an escape at `at` stands for. Half a surrogate pair is returned as it is.
+fn unescape_at(src: [u8], mut at: u64) -> u32 {
+    let e = src[at + 1]
+    if e != 'u' {
+        at += 2
+        return if e == 'n' { 10 } else if e == 't' { 9 } else if e == 'r' { 13 } else if e == 'b' { 8 } else if e == 'f' { 12 } else { e.to_u32() }
+    }
+    let c = hex4(src, at + 2)
+    at += 6
+    if c >= 0xd800 && c < 0xdc00 && at + 5 < src.len() && src[at] == '\\' && src[at + 1] == 'u' {
+        let low = hex4(src, at + 2)
+        if low >= 0xdc00 && low < 0xe000 {
+            at += 6
+            return 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+        }
+    }
+    c
+}
+
+/// The scalar starting at `at`; the caller has checked that `src` is UTF-8.
+fn utf8_at(src: [u8], mut at: u64) -> u32 {
+    let lead = src[at].to_u32()
+    let c = if lead >= 0xf0 { lead & 7 } else if lead >= 0xe0 { lead & 15 } else if lead >= 0x80 { lead & 31 } else { lead }
+    at += 1
+    while at < src.len() && (src[at] & 0xc0) == 0x80 {
+        c = (c << 6) | (src[at] & 0x3f).to_u32()
+        at += 1
+    }
+    c
+}
+
+/// Copies the quoted string in `src[from..end]` with its escapes normalised, as Python writes them.
+fn push_string(mut out: std.bytes.Bytes, src: [u8], from: u64, end: u64, ascii: bool) {
+    out.push_byte('"')
+    let at = from + 1
+    let last = end - 1
+    while at < last {
+        let run = at
+        while at < last && src[at] != '\\' && !(ascii && src[at] >= 0x7f) { at += 1 }
+        out.push_bytes(src[run..at])
+        if at >= last { break }
+        if src[at] == '\\' {
+            let c = unescape_at(src[..last], mut at)
+            if c >= 0xd800 && c < 0xe000 { push_unicode_escape(mut out, c) } else { push_escaped(mut out, c, ascii) }
+        } else {
+            push_escaped(mut out, utf8_at(src[..last], mut at), ascii)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// The text a quoted string stands for.
+pub fn unquote(src: [u8], from: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    let at = from + 1
+    while at < end - 1 {
+        if src[at] == '\\' {
+            let c = unescape_at(src[..end - 1], mut at)
+            let _ = out.push_scalar(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+        } else {
+            out.push_byte(src[at])
+            at += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte('"')
+    for c in text.chars() { push_escaped(mut out, c, true) }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// Python's `repr` of a float.
+fn push_float(mut out: std.bytes.Bytes, src: [u8]) {
+    let f = std.num.parse_f64(std.bytes.to_str(src) ?? "0") ?? 0.0
+    let text = "$f"
+    if text == "inf" { out.push_str("Infinity"); return }
+    if text == "-inf" { out.push_str("-Infinity"); return }
+    let e = text.find("e") ?? text.len()
+    out.push_str(text[0..e])
+    if e == text.len() { return }
+    let minus = text.byte(e + 1) == '-'
+    let digits: view str = text[(if minus { e + 2 } else { e + 1 })..]
+    out.push_str(if minus { "e-" } else { "e+" })
+    if digits.len() < 2 { out.push_byte('0') }
+    out.push_str(digits)
+}
+
+pub fn push_scalar_value(mut out: std.bytes.Bytes, src: [u8], n: Node, ascii: bool) {
+    if n.kind == '"' { push_string(mut out, src, n.from, n.end, ascii) }
+    else if n.kind == '.' { push_float(mut out, src[n.from..n.end]) }
+    else if n.end - n.from == 2 && src[n.from] == '-' && src[n.from + 1] == '0' { out.push_byte('0') }
+    else { out.push_bytes(src[n.from..n.end]) }
+}
+
+fn has_escape(src: [u8], n: Node) -> bool { std.bytes.find_byte(src, n.from, n.end, '\\') < n.end }
+
+fn key_less(src: [u8], a: Node, b: Node) -> bool {
+    if has_escape(src, a) || has_escape(src, b) { return unquote(src, a.from, a.end) < unquote(src, b.from, b.end) }
+    let x = src[a.from + 1..a.end - 1]
+    let y = src[b.from + 1..b.end - 1]
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n { if x[i] != y[i] { return x[i] < y[i] } }
+    x.len() < y.len()
+}
+
+struct Printer { out: std.bytes.Bytes, sort: bool, order: Vec<u64> }
+
+fn new_line(mut p: Printer, depth: u64) {
+    p.out.push_byte('\n')
+    for _ in 0..depth { p.out.push_str("    ") }
+}
+
+fn print(mut p: Printer, src: [u8], nodes: Vec<Node>, i: u64, depth: u64) {
+    let n = nodes[i]
+    if n.kind != '{' && n.kind != '[' {
+        push_scalar_value(mut p.out, src, n, false)
+        return
+    }
+    let object = n.kind == '{'
+    p.out.push_byte(n.kind)
+    // `order` is one stack shared by all open containers; this one owns the entries from `base`.
+    let base = p.order.len()
+    let sorted = true
+    let at = i + 1
+    while at < n.next {
+        if object && p.order.len() > base && sorted {
+            sorted = !key_less(src, nodes[at], nodes[p.order[p.order.len() - 1]])
+        }
+        p.order.push(at)
+        at = nodes[if object { at + 1 } else { at }].next
+    }
+    let count = p.order.len() - base
+    if object && p.sort && !sorted {
+        let keys: Vec<u64> = p.order.slice(base, p.order.len())
+        keys.sort_by { a, b => if key_less(src, nodes[a], nodes[b]) { .Less } else if key_less(src, nodes[b], nodes[a]) { .Greater } else { a.cmp(b) } }
+        for k in 0..count { p.order[base + k] = keys[k] }
+    }
+    for k in 0..count {
+        if k > 0 { p.out.push_byte(',') }
+        new_line(mut p, depth + 1)
+        let child = p.order[base + k]
+        if object {
+            push_scalar_value(mut p.out, src, nodes[child], false)
+            p.out.push_str(": ")
+            child += 1
+        }
+        print(mut p, src, nodes, child, depth + 1)
+    }
+    p.order.truncate(base)
+    if count > 0 { new_line(mut p, depth) }
+    p.out.push_byte(if object { '}' } else { ']' })
+}
+
+/// Indents by four spaces and, if asked, sorts object keys.
+pub fn format(src: [u8], sort: bool) -> std.bytes.Bytes fails { Bad } {
+    let nodes = parse(src)?
+    let p = Printer { out: std.bytes.Bytes.with_capacity(src.len() + src.len() / 2), sort, order: [] }
+    print(mut p, src, nodes, 0, 0)
+    move p.out
+}

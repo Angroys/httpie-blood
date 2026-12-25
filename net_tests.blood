@@ -1,0 +1,78 @@
+namespace morhttp.net
+
+/// Sends one request to a local socket that answers with `answer`, then closes.
+/// Returns the status, headers and body, or why it failed.
+fn talk(answer: str, method: str = "GET") -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { std.sys.IoError } {
+    let ip = std.sys.IpAddr.parse("127.0.0.1") ?? return "no address"
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0), std.sys.ListenOptions {})?
+    let result = try ask(listener, answer, method)
+    std.sys.Net.close(move listener)?
+    result?
+}
+
+fn ask(listener: std.os.Fd, answer: str, method: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    let r = morhttp.request.Request {
+        method: method.clone()
+        url: morhttp.url.parse("http://127.0.0.1:$port/", "", false) ?? return "bad URL"
+        fields: []
+        body: std.bytes.Bytes.new()
+    }
+    let c = try { open(r.url, 300_000_000, "")? } catch { e => return e.why }
+    // The answer waits in the socket until the request has been sent.
+    let result = try serve(listener, answer, mut c, r)
+    c.close()
+    result?
+}
+
+fn serve(listener: std.os.Fd, answer: str, mut c: Connection, r: morhttp.request.Request) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    let sent = try std.sys.Net.send(peer, answer)
+    let ended = try std.sys.Net.shutdown_write(peer)
+    let out = try { receive(mut c, r)? } catch { e => if e.timed_out { "timed out" } else { e.why } }
+    std.sys.Net.close(move peer)?
+    sent?
+    ended?
+    out
+}
+
+fn receive(mut c: Connection, r: morhttp.request.Request) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let reply = c.exchange(r)?
+    let out = "${reply.status} ${reply.reason}|"
+    for f in reply.fields { out.push("${f.name}=${f.value};") }
+    let body = std.bytes.Bytes.new()
+    while c.read_body(mut body)? {}
+    "$out|${body.into_str_lossy()}"
+}
+
+test "bodies" {
+    provide { std.sys.Host } {
+        assert talk("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiextra")? == "200 OK|Content-Length=2;|hi"
+        assert talk("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n3;x=1\r\n yo\r\n0\r\n\r\n")? == "200 OK|Transfer-Encoding=chunked;|hi yo"
+        assert talk("HTTP/1.0 200 Fine\r\n\r\nto the end")? == "200 Fine||to the end"
+        assert talk("HTTP/1.1 204 No Content\r\n\r\n")? == "204 No Content||"
+        assert talk("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", "HEAD")? == "200 OK|Content-Length=9;|"
+    }
+}
+
+test "interim replies are skipped" {
+    provide { std.sys.Host } {
+        assert talk("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nA: b\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")? == "200 OK|Content-Length=1;|x"
+    }
+}
+
+test "headers keep their spelling, grouped, with cookies last" {
+    provide { std.sys.Host } {
+        assert talk("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-Two: 1\r\nB: 2\r\nx-two: 3\r\nContent-Length: 0\r\n\r\n")? == "200 OK|X-Two=1;x-two=3;B=2;Content-Length=0;Set-Cookie=a=1;|"
+    }
+}
+
+test "broken replies fail" {
+    provide { std.sys.Host } {
+        assert talk("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi")?.contains("incomplete")
+        assert talk("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi")?.contains("incomplete")
+        assert talk("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")?.contains("not valid")
+        assert talk("nonsense\r\n\r\n")?.contains("not valid HTTP")
+        assert talk("")?.contains("without response")
+    }
+}

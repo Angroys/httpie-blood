@@ -1,0 +1,256 @@
+/// Builds a JSON body from `name=value` items whose names may be paths such as `a[b][0][]`.
+namespace morhttp.nested
+
+/// `raw` is the JSON text of a scalar (`kind` 0). Objects (`{`) and arrays (`[`) list their members in `kids`.
+struct Cell { kind: u8, raw: str = "", keys: Vec<str> = [], kids: Vec<u64> = [] }
+
+/// Cell 0 is the root once anything has been set.
+pub struct Tree { cells: Vec<Cell> = [] }
+
+pub struct BadPath { pub kind: str, pub why: str, pub source: str, pub from: u64, pub end: u64 }
+
+/// The message, then the name with the wrong part underlined.
+pub fn BadPath.describe(e: BadPath) -> str {
+    let out = "mor-http ${e.kind} Error: ${e.why}\n${e.source}\n"
+    let at: u64 = 0
+    for _ in e.source.chars() {
+        if at >= e.from { break }
+        out.push(" ")
+        at += 1
+    }
+    for _ in e.from..std.num.max(e.end, e.from + 1) { out.push("^") }
+    out
+}
+
+const TEXT: u8 = 't'
+const NUMBER: u8 = '0'
+
+/// `from` and `end` count characters, for the error message.
+struct Token { kind: u8, text: str, number: i64 = 0, from: u64, end: u64 }
+
+fn whole_number(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    n
+}
+
+fn text_token(text: str, escaped: u64, end: u64, count: u64) -> Token {
+    let from = end - std.num.min(end, count + escaped)
+    if escaped == 0 {
+        if whole_number(text) is .Some(number) { return Token { kind: NUMBER, text: text.clone(), number, from, end } }
+        // `\1` is the text `1`, not an index.
+        if text.len() > 1 && text.byte(0) == '\\' {
+            let rest = text[1..].clone()
+            if whole_number(rest) is .Some(_) { return Token { kind: TEXT, text: rest, from, end } }
+        }
+    }
+    Token { kind: TEXT, text: text.clone(), from, end }
+}
+
+fn tokenize(source: str) -> Vec<Token> {
+    let chars: Vec<u32> = []
+    for c in source.chars() { let scalar: u32 = c; chars.push(scalar) }
+    let out: Vec<Token> = []
+    let text = ""
+    let count: u64 = 0
+    let escaped: u64 = 0
+    let at: u64 = 0
+    while at < chars.len() {
+        let c = chars[at]
+        if c == '[' || c == ']' {
+            if count > 0 { out.push(text_token(text, escaped, at, count)) }
+            text = ""
+            count = 0
+            escaped = 0
+            out.push(Token { kind: c.to_u8(), text: if c == '[' { "[" } else { "]" }, from: at, end: at + 1 })
+        } else {
+            if c == '\\' && at + 1 < chars.len() {
+                let next = chars[at + 1]
+                if next == '[' || next == ']' || next == '\\' { escaped += 1 } else {
+                    text.push_scalar(c)
+                    count += 1
+                }
+                at += 1
+                c = next
+            }
+            text.push_scalar(c)
+            count += 1
+        }
+        at += 1
+    }
+    if count > 0 { out.push(text_token(text, escaped, at, count)) }
+    out
+}
+
+/// One step of a path: `k` for a key, `i` for an index, `a` to append.
+struct Step { kind: u8, key: str = "", index: i64 = 0, from: u64 = 0, end: u64 = 0, root: bool = false }
+
+fn Step.show(s: Step) -> str {
+    if s.kind == 'k' { return if s.root { s.key.clone() } else { "[${s.key}]" } }
+    if s.kind == 'i' { "[${s.index}]" } else { "[]" }
+}
+
+fn Step.action(s: Step) -> str { if s.kind == 'k' { "key" } else if s.kind == 'i' { "index" } else { "append" } }
+
+fn name_of(kind: u8) -> str {
+    if kind == TEXT { "a text" } else if kind == NUMBER { "a number" } else if kind == '[' { "'['" } else { "']'" }
+}
+
+struct Reader { source: str, tokens: Vec<Token>, at: u64 = 0 }
+
+fn Reader.expect(mut r: Reader, kinds: [u8]) -> Token fails { BadPath } {
+    let from: u64 = 0
+    let end: u64 = 1
+    if r.at < r.tokens.len() {
+        let t = r.tokens[r.at].clone()
+        r.at += 1
+        for k in kinds { if t.kind == k { return t } }
+        from = t.from
+        end = t.end
+    } else if r.tokens.len() > 0 {
+        from = r.tokens[r.tokens.len() - 1].end
+        end = from + 1
+    }
+    let why = "Expecting "
+    for i in 0..kinds.len() {
+        if i > 0 { why.push(if i + 1 == kinds.len() { " or " } else { ", " }) }
+        why.push(name_of(kinds[i]))
+    }
+    fail BadPath { kind: "Syntax", why, source: r.source.clone(), from, end }
+}
+
+fn parse_path(source: str) -> Vec<Step> fails { BadPath } {
+    let r = Reader { source: source.clone(), tokens: tokenize(source) }
+    let steps: Vec<Step> = []
+    if r.tokens.len() == 0 { return [Step { kind: 'k', root: true }] }
+    let first = r.expect([TEXT, NUMBER, '['])?
+    if first.kind != '[' {
+        steps.push(Step { kind: 'k', key: if first.kind == NUMBER { "${first.number}" } else { first.text.clone() }, from: first.from, end: first.end, root: true })
+    } else { r.at = 0 }
+    while r.at < r.tokens.len() {
+        let root = steps.len() == 0
+        let from = r.expect(['['])?.from
+        let t = if root { r.expect([NUMBER, ']'])? } else { r.expect([TEXT, NUMBER, ']'])? }
+        if t.kind == ']' { steps.push(Step { kind: 'a', from, end: t.end, root }); continue }
+        let end = r.expect([']'])?.end
+        if t.kind == NUMBER {
+            if t.number < 0 { fail BadPath { kind: "Value", why: "Negative indexes are not supported.", source: source.clone(), from: t.from, end: t.end } }
+            if t.number > 100_000 { fail BadPath { kind: "Value", why: "Indexes above 100000 are not supported.", source: source.clone(), from: t.from, end: t.end } }
+        }
+        steps.push(Step { kind: if t.kind == NUMBER { 'i' } else { 'k' }, key: t.text.clone(), index: t.number, from, end, root })
+    }
+    steps
+}
+
+fn type_name(c: Cell) -> str {
+    if c.kind == '{' { return "object" }
+    if c.kind == '[' { return "array" }
+    let b = c.raw.byte(0)
+    if b == '"' { "string" } else if b == 'n' { "NoneType" } else if b == 't' || b == 'f' { "bool" } else { "number" }
+}
+
+fn Tree.add(mut t: Tree, move c: Cell) -> u64 {
+    t.cells.push(move c)
+    t.cells.len() - 1
+}
+
+fn container(step: Step) -> Cell { Cell { kind: if step.kind == 'k' { '{' } else { '[' } } }
+
+fn check_type(t: Tree, cursor: u64, source: str, steps: Vec<Step>, i: u64) fails { BadPath } {
+    let want: u8 = if steps[i].kind == 'k' { '{' } else { '[' }
+    if t.cells[cursor].kind == want { return }
+    let before = ""
+    for k in 0..i { before.push(steps[k].show()) }
+    let why = "Cannot perform '${steps[i].action()}' based access on '$before' which has a type of '${type_name(t.cells[cursor])}' but this operation requires a type of '${if want == '{' { "object" } else { "array" }}'."
+    fail BadPath { kind: "Type", why, source: source.clone(), from: steps[i].from, end: steps[i].end }
+}
+
+/// Copies a parsed JSON value into the tree and returns its cell.
+fn Tree.import(mut t: Tree, src: str, nodes: Vec<morhttp.json.Node>, i: u64) -> u64 {
+    let n = nodes[i]
+    if n.kind != '{' && n.kind != '[' {
+        let raw = std.bytes.Bytes.new()
+        morhttp.json.push_scalar_value(mut raw, src, n, true)
+        return t.add(Cell { kind: 0, raw: raw.into_str_lossy() })
+    }
+    let at = i + 1
+    let cell = Cell { kind: n.kind }
+    while at < n.next {
+        if n.kind == '{' {
+            let key = morhttp.json.unquote(src, nodes[at].from, nodes[at].end)
+            let kid = t.import(src, nodes, at + 1)
+            at = nodes[at + 1].next
+            // Repeated keys are all kept, as they were written.
+            cell.keys.push(key)
+            cell.kids.push(kid)
+        } else {
+            cell.kids.push(t.import(src, nodes, at))
+            at = nodes[at].next
+        }
+    }
+    t.add(move cell)
+}
+
+fn member(c: Cell, key: str) -> Option<u64> {
+    for i in 0..c.keys.len() { if c.keys[i] == key { return .Some(c.kids[i]) } }
+    .None
+}
+
+fn set_member(mut c: Cell, key: str, kid: u64) {
+    for i in 0..c.keys.len() { if c.keys[i] == key { c.kids[i] = kid; return } }
+    c.keys.push(key.clone())
+    c.kids.push(kid)
+}
+
+/// Sets the value at the path `name` to the JSON text `value`, which must already be valid.
+pub fn Tree.set(mut t: Tree, name: str, value: str) fails { BadPath, morhttp.json.Bad } {
+    let nodes = morhttp.json.parse(value)?
+    let steps = parse_path(name)?
+    if t.cells.len() == 0 { let _ = t.add(container(steps[0])) }
+    let cursor: u64 = 0
+    for i in 0..steps.len() {
+        check_type(t, cursor, name, steps, i)?
+        let kind = steps[i].kind
+        let last = i + 1 == steps.len()
+        let found: Option<u64> = .None
+        let index = steps[i].index.to_u64()
+        if kind == 'k' { if !last { found = member(t.cells[cursor], steps[i].key) } }
+        else if kind == 'i' {
+            while t.cells[cursor].kids.len() <= index {
+                let empty = t.add(Cell { kind: 0, raw: "null" })
+                t.cells[cursor].kids.push(empty)
+            }
+            let old = t.cells[cursor].kids[index]
+            if !last && t.cells[old].raw != "null" { found = .Some(old) }
+        }
+        let next = if found is .Some(old) { old } else {
+            let made = if last { t.import(value, nodes, 0) } else { t.add(container(steps[i + 1])) }
+            if kind == 'k' { set_member(mut t.cells[cursor], steps[i].key, made) }
+            else if kind == 'i' { t.cells[cursor].kids[index] = made }
+            else { t.cells[cursor].kids.push(made) }
+            made
+        }
+        cursor = next
+    }
+}
+
+fn write(t: Tree, i: u64, mut out: std.bytes.Bytes) {
+    let kind = t.cells[i].kind
+    if kind == 0 { out.push_str(t.cells[i].raw); return }
+    out.push_byte(kind)
+    for k in 0..t.cells[i].kids.len() {
+        if k > 0 { out.push_str(", ") }
+        if kind == '{' {
+            out.push_str(morhttp.json.quote(t.cells[i].keys[k]))
+            out.push_str(": ")
+        }
+        write(t, t.cells[i].kids[k], mut out)
+    }
+    out.push_byte(if kind == '{' { '}' } else { ']' })
+}
+
+/// The whole body on one line, or nothing if no value was set.
+pub fn Tree.text(t: Tree) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if t.cells.len() > 0 { write(t, 0, mut out) }
+    out
+}
