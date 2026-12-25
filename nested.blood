@@ -11,7 +11,7 @@ pub struct BadPath { pub kind: str, pub why: str, pub source: str, pub from: u64
 
 /// The message, then the name with the wrong part underlined.
 pub fn BadPath.describe(e: BadPath) -> str {
-    let out = "mor-http ${e.kind} Error: ${e.why}\n${e.source}\n"
+    let out = "httpie-blood ${e.kind} Error: ${e.why}\n${e.source}\n"
     let at: u64 = 0
     for _ in e.source.chars() {
         if at >= e.from { break }

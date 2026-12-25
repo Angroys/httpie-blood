@@ -9,7 +9,7 @@ fn made(args: Vec<str>, input: Option<str> = .None) -> str needs { std.sys.Fs, s
 }
 
 const USUAL: str = "Accept-Encoding: gzip, deflate, zstd\r\nAccept: */*\r\nConnection: keep-alive\r\n"
-const AGENT: str = "User-Agent: mor-http/0.1.0\r\n"
+const AGENT: str = "User-Agent: httpie-blood/0.1.0\r\n"
 const JSON: str = "Accept: application/json, */*;q=0.5\r\nContent-Type: application/json\r\n"
 
 test "plain requests" {

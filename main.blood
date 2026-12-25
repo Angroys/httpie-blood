@@ -1,4 +1,4 @@
-/// mor-http: a command line HTTP client in the manner of HTTPie.
+/// httpie-blood: a command line HTTP client in the manner of HTTPie.
 namespace morhttp
 
 const OK: u8 = 0
@@ -8,10 +8,10 @@ const TOO_MANY_REDIRECTS: u8 = 6
 /// Largest body kept in memory for formatting or decompression.
 const MAX_BODY: u64 = 1_073_741_824
 
-fn complain(level: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("\nmor-http: $level: $why\n\n") }
+fn complain(level: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("\nhttpie-blood: $level: $why\n\n") }
 
 fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage:\n    mor-http [METHOD] URL [REQUEST_ITEM ...]\n\nerror:\n    $why\n\nfor more information:\n    run 'mor-http --help'\n")
+    std.sys.Stdio.eprintln("usage:\n    httpie-blood [METHOD] URL [REQUEST_ITEM ...]\n\nerror:\n    $why\n\nfor more information:\n    run 'httpie-blood --help'\n")
     ERROR
 }
 
@@ -157,7 +157,7 @@ fn run(args: Vec<str>) -> u8
     let r = try { morhttp.request.build(o, move input)? } catch {
         e => {
             if e.usage { return refuse(e.why) }
-            if e.why.starts_with("mor-http ") { std.sys.Stdio.eprintln(e.why) } else { complain("error", e.why) }
+            if e.why.starts_with("httpie-blood ") { std.sys.Stdio.eprintln(e.why) } else { complain("error", e.why) }
             return ERROR
         }
     }

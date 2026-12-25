@@ -4,10 +4,10 @@ namespace morhttp.options
 pub const VERSION: str = "0.1.0"
 
 pub const HELP: str = """
-mor-http: a command line HTTP client
+httpie-blood: a command line HTTP client
 
 usage:
-    mor-http [METHOD] URL [REQUEST_ITEM ...]
+    httpie-blood [METHOD] URL [REQUEST_ITEM ...]
 
 METHOD defaults to GET, or to POST when there is data to send.
 URL may leave out http://, and :3000/path means http://localhost:3000/path.

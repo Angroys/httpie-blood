@@ -148,7 +148,7 @@ fn credentials(o: morhttp.options.Options, u: morhttp.url.Url, stdin_free: bool)
     if o.auth_type == "bearer" { return .Some("Bearer $given") }
     if !given.contains(":") {
         if !stdin_free { fail Refused { why: "Unable to prompt for passwords because --ignore-stdin is set.", usage: true } }
-        let typed = std.sys.Tty.prompt_no_echo("mor-http: password for $given@${u.authority()}: ", 4096) ?? fail Refused { why: "Unable to read the password.", usage: false }
+        let typed = std.sys.Tty.prompt_no_echo("httpie-blood: password for $given@${u.authority()}: ", 4096) ?? fail Refused { why: "Unable to read the password.", usage: false }
         given = "$given:${typed.into_str_lossy()}"
     }
     .Some("Basic ${std.enc.base64_str(given, .Standard)}")
@@ -237,7 +237,7 @@ pub fn build(o: morhttp.options.Options, move input: Option<std.bytes.Bytes>) ->
 
     // Headers from the options, then the ones the user typed.
     let has_data = from_input || data_items > 0
-    let fields: Vec<Field> = [Field { name: "User-Agent", value: "mor-http/${morhttp.options.VERSION}" }]
+    let fields: Vec<Field> = [Field { name: "User-Agent", value: "httpie-blood/${morhttp.options.VERSION}" }]
     let as_json = o.json || (has_data && !o.form)
     if as_json {
         set(mut fields, "Accept", "application/json, */*;q=0.5")
