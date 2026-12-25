@@ -1,0 +1,471 @@
+/// Sends a job's requests one after another and prints what the options ask for.
+namespace httpie.client
+
+const BLOCK: u64 = 102400
+
+/// Ends the program with `code` and, if there is one, a message.
+pub struct Halt { pub code: u8, pub why: str }
+
+struct State {
+    p: httpie.message.Printer
+    conn: Option<httpie.net.Conn> = .None
+    exit: u8 = 0
+    before: bool = false
+    split: bool = false
+}
+
+fn stop(why: str) -> Halt { Halt { code: 1, why: why.clone() } }
+
+fn io_stop(e: std.sys.IoError, path: str) -> Halt {
+    let name = match e.kind { .NotFound => "FileNotFoundError", .Denied => "PermissionError", .IsDir => "IsADirectoryError", .NotDir => "NotADirectoryError", .Exists => "FileExistsError", .BrokenPipe => "BrokenPipeError", _ => "OSError" }
+    let where_ = if path.len() > 0 { ": ${httpie.args.repr(path)}" } else if e.path.len() > 0 { ": ${httpie.args.repr("${e.path}")}" } else { "" }
+    stop("$name: [Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}$where_")
+}
+
+fn net_stop(j: httpie.job.Job, r: httpie.request.Request, f: httpie.net.Failed) -> Halt {
+    if f.why.contains(httpie.net.STOPPED) { return Halt { code: 130, why: "" } }
+    if f.timed_out { return Halt { code: 2, why: "Request timed out (${httpie.args.float(j.args.timeout)}s)." } }
+    if !f.about { return stop(f.why) }
+    stop("${f.why} while doing a ${r.method} request to URL: ${r.url.origin()}${r.url.target}")
+}
+
+fn exit_for(status: u64, follow: bool) -> u8 {
+    if status >= 300 && status < 400 && !follow { return 3 }
+    if status >= 400 && status < 500 { return 4 }
+    if status >= 500 && status < 600 { return 5 }
+    0
+}
+
+fn State.check(s: State) fails { Halt } { if !s.p.out.is_open() { fail stop("BrokenPipeError: ${s.p.out.failed}") } }
+
+fn State.show_request(mut s: State, j: httpie.job.Job, r: httpie.request.Request) needs { std.sys.Fs } fails { Halt } {
+    let head = j.show.contains("H")
+    let body = j.show.contains("B")
+    if s.before && (head || body) && (s.split || !j.term.stdout_tty) { s.p.gap() }
+    s.split = false
+    let now = body && !r.body.is_streamed()
+    if body && !now { s.split = j.term.stdout_tty }
+    let v = s.p.view(r.fields, false)
+    if head { s.p.head(r.head(), v) }
+    if now {
+        s.p.whole(mut v, r.body.data.view_of(), head)
+        if j.term.stdout_tty { s.p.gap() }
+    }
+    s.before = body
+    s.check()?
+}
+
+fn secure(j: httpie.job.Job) -> httpie.net.Secure needs { std.sys.Env } {
+    let s = httpie.net.Secure { cert: j.args.cert.clone() ?? "", key: j.args.cert_key.clone() ?? "", pass: j.args.cert_key_pass.clone() ?? "", version: j.args.ssl_version.clone() ?? "", ciphers: j.args.ciphers.clone() ?? "" }
+    let v = std.text.lower(j.args.verify)
+    if v == "no" || v == "false" { s.check = false } else if v == "yes" || v == "true" {
+        for name in ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] { if s.trust.len() == 0 { s.trust = std.sys.Env.var(name) ?? "" } }
+    } else { s.trust = j.args.verify.clone() }
+    s
+}
+
+fn State.take(mut s: State) -> Option<httpie.net.Conn> {
+    let c = move s.conn
+    s.conn = .None
+    c
+}
+
+fn State.put(mut s: State, move c: httpie.net.Conn) needs { std.sys.Net, std.sys.Poll } {
+    let old = move s.conn
+    s.conn = .Some(c)
+    if move old is .Some(k) { k.close() }
+}
+
+/// The open connection if it still works and leads to the same place; any other is closed.
+fn State.reuse(mut s: State, key: str) -> Option<httpie.net.Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    match s.take() {
+        .Some(k) => {
+            let c = move k
+            if c.key == key && !c.is_stale() { return .Some(c) }
+            c.close()
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Sends the request and reads the reply's head. Uses the open connection again if it leads to the same place.
+fn State.exchange(mut s: State, j: httpie.job.Job, mut r: httpie.request.Request, first: Vec<httpie.fields.Field>, show: bool) -> httpie.net.Reply
+    needs { std.sys.Host } fails { Halt } {
+    let by: Option<httpie.proxy.Proxy> = .None
+    if httpie.proxy.pick(r.url, j.args.proxy) is .Some(text) {
+        let at = text.find("://") ?? 0
+        let scheme = std.text.lower(text[..at].clone())
+        if at > 0 && scheme != "http" && scheme != "https" && !scheme.starts_with("socks") {
+            fail net_stop(j, r, httpie.net.Failed { why: "InvalidURL: Not supported URL scheme Proxy URL had unsupported scheme $scheme, should use http:// or https://" })
+        }
+        by = .Some(httpie.proxy.parse(text) ?? fail stop("InvalidProxyURL: Please check proxy URL. It is malformed and could be missing the host. ($text)"))
+    }
+    let key = "${r.url.origin()} ${if by is .Some(p) { "${p.kind}://${p.user}@${p.host}:${p.port}" } else { "" }}"
+    let limit = (j.args.timeout * 1000000000.0).to_u64()
+    let c = match s.reuse(key) {
+        .Some(k) => k,
+        .None => try { httpie.net.open(r.url, by, secure(j), limit, key)? } catch { f => fail net_stop(j, r, f) },
+    }
+    c.target = r.url.target.clone()
+    let bad: Option<Halt> = .None
+    let reply: Option<httpie.net.Reply> = .None
+    let extra: Vec<httpie.fields.Field> = []
+    if c.proxied && by is .Some(p) && p.user.len() > 0 { extra.push(httpie.fields.of("Proxy-Authorization", httpie.auth.basic(p.user, p.password))) }
+    try {
+        let wire = r.wire(c.proxied, extra)
+        let chunked = r.is_chunked()
+        let part = std.bytes.Bytes.new()
+        if r.body.kind is .Bytes && !r.body.chunked && !chunked {
+            // Small bodies travel with the head.
+            if r.body.data.len() < 65536 { wire.push_bytes(r.body.data.view_of()); let _ = c.send(wire.view_of())? } else {
+                if c.send(wire.view_of())? { let _ = c.send(r.body.data.view_of())? }
+            }
+        } else {
+            let ok = c.send(wire.view_of())?
+            while ok && r.body.next(mut part)? {
+                if part.len() == 0 { continue }
+                if show && j.show.contains("B") {
+                    let v = s.p.view(first, false)
+                    s.p.whole(mut v, part.view_of(), false)
+                    s.check()?
+                }
+                if chunked {
+                    let framed = std.bytes.Bytes.with_capacity(part.len() + 16)
+                    framed.push_str(size_line(part.len()))
+                    framed.push_bytes(part.view_of())
+                    framed.push_str("\r\n")
+                    ok = c.send(framed.view_of())?
+                } else { ok = c.send(part.view_of())? }
+            }
+            if ok && chunked { let _ = c.send("0\r\n\r\n")? }
+        }
+        reply = .Some(c.head(r.method, if j.args.max_headers > 0 { j.args.max_headers.to_u64() } else { 0 })?)
+    } catch {
+        httpie.net.Failed { why, timed_out, about } => bad = .Some(net_stop(j, r, httpie.net.Failed { why, timed_out, about }))
+        std.sys.IoError { kind, path } => bad = .Some(io_stop(std.sys.IoError { kind, path }, ""))
+        Halt { code, why } => bad = .Some(Halt { code, why })
+    }
+    if bad is .Some(h) { c.close(); fail h }
+    s.put(move c)
+    reply ?? fail stop("ConnectionError: no reply")
+}
+
+/// The next 100 KB, as the original reads them; of a body that breaks off, only whole blocks are used.
+fn State.block(mut s: State, j: httpie.job.Job, r: httpie.request.Request, mut d: httpie.net.Decoding, mut part: std.bytes.Bytes, chunked: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Halt } {
+    let more = s.next(j, r, mut d, mut part)?
+    if chunked || part.len() >= BLOCK || !more { return more }
+    let bit = std.bytes.Bytes.new()
+    while more && part.len() < BLOCK {
+        more = s.next(j, r, mut d, mut bit)?
+        part.push_bytes(bit.view_of())
+    }
+    more
+}
+
+fn is_chunked(a: httpie.net.Reply) -> bool { std.text.lower(httpie.fields.get(a.fields, "Transfer-Encoding") ?? "").contains("chunked") }
+
+fn size_line(n: u64) -> str {
+    let out = ""
+    let shift: u64 = 64
+    let begun = false
+    while shift > 0 {
+        shift -= 4
+        let d = (n >> shift) & 15
+        if d > 0 || begun || shift == 0 { out.push_byte(std.enc.hex_digit_lower(d)); begun = true }
+    }
+    out.push("\r\n")
+    out
+}
+
+/// The next part of the body with its encodings undone. False at the end.
+fn State.next(mut s: State, j: httpie.job.Job, r: httpie.request.Request, mut d: httpie.net.Decoding, mut part: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Halt } {
+    part.clear()
+    let c = s.take() ?? return false
+    let bad: Option<httpie.net.Failed> = .None
+    let more = true
+    try {
+        more = c.body(mut part)?
+        d.step(mut part, !more)?
+    } catch { f => bad = .Some(f) }
+    if bad is .Some(f) { c.close(); fail net_stop(j, r, f) }
+    s.put(move c)
+    more
+}
+
+fn State.show_reply(mut s: State, j: httpie.job.Job, r: httpie.request.Request, a: httpie.net.Reply, spent: u64, since: u64) needs { std.sys.Host } fails { Halt } {
+    let head = j.show.contains("h")
+    let body = j.show.contains("b")
+    let meta = j.show.contains("m")
+    if s.before && (head || body || meta) && (s.split || !j.term.stdout_tty) { s.p.gap() }
+    s.split = false
+    if j.args.check_status || j.args.download {
+        s.exit = exit_for(a.status, j.args.follow || j.args.download)
+        if s.exit != 0 && (!j.term.stdout_tty || j.args.quiet == 1) { httpie.say.log(j.term, j.args.style, "warning", "HTTP ${a.status} ${a.reason}") }
+    }
+    s.before = body
+    if !head && !body && !meta { return }
+    let v = s.p.view(a.fields, true)
+    if head {
+        let text = "HTTP/${a.version} ${a.status} ${a.reason}"
+        for f in a.fields { if f.name != "Set-Cookie" { text.push("\r\n${f.name}: ${f.value}") } }
+        for f in a.fields { if f.name == "Set-Cookie" { for one in httpie.cookies.split_header(f.value) { text.push("\r\nSet-Cookie: $one") } } }
+        s.p.head(text, v)
+    }
+    if body { s.show_body(j, r, a, mut v, head)? }
+    if meta { s.p.meta((spent + std.sys.Clock.now() - since).to_f64() / 1000000000.0, body) }
+    if j.term.stdout_tty && body && !meta { s.p.gap() }
+    s.check()?
+}
+
+fn State.show_body(mut s: State, j: httpie.job.Job, r: httpie.request.Request, a: httpie.net.Reply, mut v: httpie.message.View, head: bool) needs { std.sys.Host } fails { Halt } {
+    let d = httpie.net.Decoding.of(a.fields)
+    let part = std.bytes.Bytes.new()
+    if s.p.is_raw() {
+        let now = j.args.stream || is_chunked(a)
+        while true {
+            let more = s.block(j, r, mut d, mut part, now)?
+            s.p.out.bytes(part.view_of())
+            s.check()?
+            if !more { return }
+        }
+    }
+    let held = std.bytes.Bytes.new()
+    if s.p.needs_all(v) {
+        while true {
+            let more = s.next(j, r, mut d, mut part)?
+            if std.bytes.find_byte(part.view_of(), 0, part.len(), 0) < part.len() { s.p.hide(mut v, head); return }
+            held.push_bytes(part.view_of())
+            if !more { break }
+        }
+        s.p.pretty(mut v, held.view_of())
+        return
+    }
+    // Line by line. Every `\r` and `\n` ends a line, as in the original, so `\r\n` makes an empty one.
+    while true {
+        let more = s.next(j, r, mut d, mut part)?
+        held.push_bytes(part.view_of())
+        let from: u64 = 0
+        for i in held.len() - part.len()..held.len() {
+            let b = held.view_of()[i]
+            if b != '\n' && b != '\r' { continue }
+            if !s.p.line(mut v, held.view_of()[from..i], "\n", head) { return }
+            from = i + 1
+        }
+        s.check()?
+        if from > 0 {
+            let left = std.bytes.Bytes.new()
+            left.push_bytes(held.view_of()[from..])
+            held = left
+        }
+        if !more { break }
+    }
+    if held.len() > 0 { let _ = s.p.line(mut v, held.view_of(), "\n", head) }
+}
+
+/// Reads the rest of a body that is not printed, so that the connection can be used again.
+fn State.skip(mut s: State, j: httpie.job.Job, r: httpie.request.Request) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Halt } {
+    let d = httpie.net.Decoding.of([])
+    let part = std.bytes.Bytes.new()
+    while s.next(j, r, mut d, mut part)? {}
+}
+
+fn State.finish(move s: State) needs { std.sys.Net, std.sys.Poll } {
+    let State { conn, .. } = move s
+    if move conn is .Some(k) { k.close() }
+}
+
+/// Runs everything and gives the exit code.
+pub fn run(move j: httpie.job.Job) -> u8 needs { std.sys.Host } fails { Halt } {
+    let s = State { p: httpie.message.Printer.of(j) }
+    let code = try { work(mut j, mut s)? } catch { h => { s.finish(); fail h } }
+    s.finish()
+    code
+}
+
+fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+fn work(mut j: httpie.job.Job, mut s: State) -> u8 needs { std.sys.Host } fails { Halt } {
+    let now = httpie.cookies.now()
+    let resumed: u64 = 0
+    if j.args.download {
+        j.args.follow = true
+        httpie.fields.set(mut j.headers, "Accept-Encoding", "identity")
+        if j.args.download_resume && j.download_to is .Some(raw) {
+            let fd = std.os.from_raw(raw)
+            resumed = std.sys.Fs.size(fd) ?? 0
+            let _ = std.os.into_raw(move fd)
+            if resumed > 0 { httpie.fields.set(mut j.headers, "Range", "bytes=$resumed-") }
+        }
+    }
+
+    let session: Option<httpie.session.Session> = .None
+    let named = j.args.session.clone() ?? j.args.session_read_only.clone() ?? ""
+    let kept: Vec<httpie.fields.Field> = []
+    if named.len() > 0 {
+        let host = httpie.fields.get(j.headers, "Host") ?? ""
+        if host.len() == 0 {
+            host = httpie.job.authority(j.url)
+            if httpie.url.last(host, "@") is .Some(at) { host = host[at + 1..].clone() }
+        }
+        if host.len() == 0 { host = "localhost" }
+        let x = try { httpie.session.open(httpie.config.dir(), named, host)? } catch { b => fail stop(b.text()) }
+        if x.warning.len() > 0 { httpie.say.log(j.term, j.args.style, "warning", x.warning) }
+        kept = x.headers.clone()
+        session = .Some(x)
+    }
+
+    let fields = httpie.request.wanted(j, kept)
+    let auth = j.auth.clone()
+    let jar = httpie.cookies.Jar {}
+    if session is .Some(old) {
+        let x = old.clone()
+        x.take_headers(mut fields, now)
+        if j.auth_used { x.set_auth(j.args.auth_type ?? "basic", j.raw_auth.clone()) } else { auth = x.auth() }
+        x.jar.clear_expired(now)
+        jar = x.jar.clone()
+        session = .Some(x)
+    }
+    if auth is .None && !j.args.ignore_netrc {
+        if httpie.auth.from_netrc(httpie.job.host_of(j.url)) is .Some(n) { auth = .Some(httpie.auth.Auth { kind: "basic", user: n.0.clone(), password: n.1.clone() }) }
+    }
+    let line: Option<str> = .None
+    let digest: Option<httpie.auth.Auth> = .None
+    if auth is .Some(a) {
+        match a.kind {
+            "bearer" => line = .Some("Bearer ${a.user}"),
+            "digest" => digest = .Some(a.clone()),
+            _ => line = .Some(httpie.auth.basic(a.user, a.password)),
+        }
+    }
+    let r = try { httpie.request.build(j, fields, jar, line, now)? } catch {
+        std.sys.IoError { kind, path } => fail io_stop(std.sys.IoError { kind, path }, "")
+        httpie.request.Refused { why } => fail stop(why)
+    }
+    let first = r.fields.clone()
+    let origin = r.url.clone()
+    let over: Vec<(str, str)> = []
+    let count: i64 = 0
+    let challenge = httpie.auth.Digest {}
+    let last: Option<httpie.net.Reply> = .None
+
+    while true {
+        s.show_request(j, r)?
+        if j.args.offline { break }
+        let started = std.sys.Clock.now()
+        let a = s.exchange(j, mut r, first, true)?
+        let since = std.sys.Clock.now()
+        let spent = since - started
+        for f in a.fields { if httpie.fields.same(f.name, "Set-Cookie") { jar.take(f.value, r.url, now) } }
+        if digest is .Some(who) && a.status >= 400 && a.status < 500 && challenge.read(httpie.fields.get(a.fields, "WWW-Authenticate") ?? "") {
+            // The same request again, now with an answer. The first reply is never shown.
+            s.skip(j, r)?
+            let again = r.clone()
+            again.body.rewind()
+            if challenge.answer(who, r.method, r.url.target) is .Some(text) { httpie.fields.set(mut again.fields, "Authorization", text) }
+            httpie.fields.drop_first(mut again.fields, "Cookie")
+            if jar.header(r.url, now) is .Some(c) { again.fields.push(httpie.fields.of("Cookie", c)) }
+            a = s.exchange(j, mut again, first, true)?
+            since = std.sys.Clock.now()
+            spent = 0
+            for f in a.fields { if httpie.fields.same(f.name, "Set-Cookie") { jar.take(f.value, r.url, now) } }
+            r = again
+        }
+        for e in httpie.cookies.expired(httpie.fields.get(a.fields, "Set-Cookie") ?? "", now) { over.push(e.clone()) }
+        count += 1
+        if is_redirect(a.status) && httpie.fields.get(a.fields, "Location") is .Some(to) {
+            if j.args.max_redirects != 0 && count == j.args.max_redirects { fail Halt { code: 6, why: "Too many redirects (--max-redirects=${j.args.max_redirects})." } }
+            if j.args.follow {
+                let next = r.clone()
+                try { next.follow(a.status, to, jar, !j.args.ignore_netrc, now)? } catch { x => fail stop(x.why) }
+                // Digest answers belong to one server.
+                if !httpie.request.trusts(r.url, next.url) { digest = .None }
+                if j.args.all { s.show_reply(j, r, a, spent, since)? } else { s.skip(j, r)? }
+                r = next
+                continue
+            }
+        }
+        s.show_reply(j, r, a, spent, since)?
+        last = .Some(a)
+        break
+    }
+
+    if session is .Some(old) {
+        if old.is_new() || j.args.session_read_only is .None {
+            let x = old.clone()
+            jar.clear_expired(httpie.cookies.now())
+            for o in over { jar.remove(o.0, o.1) }
+            x.jar = jar.clone()
+            try { x.save(false)? } catch { e => fail io_stop(e, "") }
+        }
+    }
+    if s.split { s.p.gap() }
+    if j.args.download && s.exit == 0 && last is .Some(a) { s.save_body(j, r, origin, a, resumed)? }
+    s.exit
+}
+
+fn State.save_body(mut s: State, j: httpie.job.Job, r: httpie.request.Request, origin: httpie.url.Url, a: httpie.net.Reply, resumed: u64) needs { std.sys.Host } fails { Halt } {
+    let size: Option<u64> = .None
+    if httpie.fields.get(a.fields, "Content-Length") is .Some(v) { let n: Option<u64> = try std.num.parse_u64(v); size = n }
+    let from: u64 = 0
+    let name = j.download_name.clone()
+    let raw: i32 = 1
+    if j.download_to is .Some(given) {
+        raw = given
+        if j.args.download_resume && a.status == 206 {
+            size = .Some(try { httpie.download.total(httpie.fields.get(a.fields, "Content-Range"), resumed)? } catch { b => fail stop(b.why) })
+            from = resumed
+        } else {
+            let fd = std.os.from_raw(raw)
+            let _ = try std.sys.Fs.truncate(fd, 0)
+            let _ = std.os.into_raw(move fd)
+        }
+    } else {
+        name = httpie.download.pick_name(origin, a.fields)
+        raw = std.os.into_raw(try { std.sys.Fs.open(name, .Append)? } catch { e => fail io_stop(e, name) })
+    }
+    let to = httpie.out.to(raw)
+    let show = httpie.download.begin(j.term, name, size, from)
+    let d = httpie.net.Decoding.of(a.fields)
+    let part = std.bytes.Bytes.new()
+    let bad: Option<Halt> = .None
+    while true {
+        let more = try { s.block(j, r, mut d, mut part, is_chunked(a))? } catch { h => { bad = .Some(h); part.clear(); false } }
+        to.bytes(part.view_of())
+        if !to.is_open() { bad = .Some(stop("OSError: ${to.failed}")) }
+        show.add(part.len())
+        if !more || bad is .Some(_) { break }
+    }
+    show.end(bad is .None)
+    if bad is .Some(h) { fail h }
+    if show.missing() is .Some(why) {
+        s.exit = 1
+        httpie.say.log(j.term, j.args.style, "error", why)
+    }
+}
+
+/// The body behind a URL, for the program's own use.
+pub fn fetch(url: httpie.url.Url) -> std.bytes.Bytes needs { std.sys.Host } fails { Halt } {
+    let j = httpie.job.Job { args: httpie.args.Args {}, term: httpie.say.Term {}, out: -1, show: "" }
+    let s = State { p: httpie.message.Printer.of(j) }
+    let fields: Vec<httpie.fields.Field> = [httpie.fields.of("User-Agent", "HTTPie/${httpie.say.VERSION}"), httpie.fields.of("Accept-Encoding", "gzip, deflate, zstd"), httpie.fields.of("Accept", "*/*")]
+    let r = httpie.request.Request { method: "GET", url: url.clone(), fields, body: httpie.body.Body {} }
+    let all = std.bytes.Bytes.new()
+    let bad: Option<Halt> = .None
+    try {
+        let a = s.exchange(j, mut r, [], false)?
+        if a.status >= 400 { fail stop("HTTPError: ${a.status} ${a.reason} for url: ${url.origin()}${url.target}") }
+        let d = httpie.net.Decoding.of(a.fields)
+        let part = std.bytes.Bytes.new()
+        while true {
+            let more = s.next(j, r, mut d, mut part)?
+            all.push_bytes(part.view_of())
+            if !more { break }
+        }
+    } catch { h => bad = .Some(h) }
+    s.finish()
+    if bad is .Some(h) { fail h }
+    all
+}

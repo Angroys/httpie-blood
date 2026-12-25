@@ -1,4 +1,4 @@
-namespace morhttp.url
+namespace httpie.url
 
 fn show(typed: str) -> str {
     try {
@@ -41,7 +41,7 @@ test "parameters and credentials" {
 }
 
 test "refused" {
-    assert show("http://") == "Invalid URL 'http://': No host supplied"
+    assert show("http://") == "InvalidURL: Invalid URL 'http://': No host supplied"
     for s in ["ftp://x.y", "x.y:99999", "x.y:abc", "[::1", "[zz]", "a b.c", "x.y\r\nA:b", ":@"] { assert !show(s).starts_with("http://") }
 }
 

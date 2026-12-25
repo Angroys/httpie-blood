@@ -1,8 +1,11 @@
 /// Builds a JSON body from `name=value` items whose names may be paths such as `a[b][0][]`.
-namespace morhttp.nested
+namespace httpie.nested
 
 /// `raw` is the JSON text of a scalar (`kind` 0). Objects (`{`) and arrays (`[`) list their members in `kids`.
-struct Cell { kind: u8, raw: str = "", keys: Vec<str> = [], kids: Vec<u64> = [] }
+///
+/// An object given as JSON (`fixed`) keeps `shown` whatever is set in it later, as in the original: those changes
+/// go to `keys` and `kids` and are never printed.
+struct Cell { kind: u8, raw: str = "", keys: Vec<str> = [], kids: Vec<u64> = [], fixed: bool = false, shown_keys: Vec<str> = [], shown: Vec<u64> = [] }
 
 /// Cell 0 is the root once anything has been set.
 pub struct Tree { cells: Vec<Cell> = [] }
@@ -11,7 +14,7 @@ pub struct BadPath { pub kind: str, pub why: str, pub source: str, pub from: u64
 
 /// The message, then the name with the wrong part underlined.
 pub fn BadPath.describe(e: BadPath) -> str {
-    let out = "httpie-blood ${e.kind} Error: ${e.why}\n${e.source}\n"
+    let out = "HTTPie ${e.kind} Error: ${e.why}\n${e.source}\n"
     let at: u64 = 0
     for _ in e.source.chars() {
         if at >= e.from { break }
@@ -134,7 +137,8 @@ fn parse_path(source: str) -> Vec<Step> fails { BadPath } {
         let end = r.expect([']'])?.end
         if t.kind == NUMBER {
             if t.number < 0 { fail BadPath { kind: "Value", why: "Negative indexes are not supported.", source: source.clone(), from: t.from, end: t.end } }
-            if t.number > 100_000 { fail BadPath { kind: "Value", why: "Indexes above 100000 are not supported.", source: source.clone(), from: t.from, end: t.end } }
+            // The original would try, and run out of memory.
+            if t.number > 10_000_000 { fail BadPath { kind: "Value", why: "Indexes above 10000000 are not supported.", source: source.clone(), from: t.from, end: t.end } }
         }
         steps.push(Step { kind: if t.kind == NUMBER { 'i' } else { 'k' }, key: t.text.clone(), index: t.number, from, end, root })
     }
@@ -165,26 +169,26 @@ fn check_type(t: Tree, cursor: u64, source: str, steps: Vec<Step>, i: u64) fails
 }
 
 /// Copies a parsed JSON value into the tree and returns its cell.
-fn Tree.import(mut t: Tree, src: str, nodes: Vec<morhttp.json.Node>, i: u64) -> u64 {
+fn Tree.import(mut t: Tree, src: str, nodes: Vec<httpie.json.Node>, i: u64) -> u64 {
     let n = nodes[i]
     if n.kind != '{' && n.kind != '[' {
         let raw = std.bytes.Bytes.new()
-        morhttp.json.push_scalar_value(mut raw, src, n, true)
+        httpie.json.push_scalar_value(mut raw, src, n, true)
         return t.add(Cell { kind: 0, raw: raw.into_str_lossy() })
     }
     let at = i + 1
-    let cell = Cell { kind: n.kind }
-    while at < n.next {
+    let cell = Cell { kind: n.kind, fixed: n.kind == '{' }
+    while at < n.next.to_u64() {
         if n.kind == '{' {
-            let key = morhttp.json.unquote(src, nodes[at].from, nodes[at].end)
+            let key = httpie.json.name_of(src, nodes[at])
             let kid = t.import(src, nodes, at + 1)
-            at = nodes[at + 1].next
+            at = nodes[at + 1].next.to_u64()
             // Repeated keys are all kept, as they were written.
-            cell.keys.push(key)
-            cell.kids.push(kid)
+            cell.shown_keys.push(key)
+            cell.shown.push(kid)
         } else {
             cell.kids.push(t.import(src, nodes, at))
-            at = nodes[at].next
+            at = nodes[at].next.to_u64()
         }
     }
     t.add(move cell)
@@ -202,8 +206,8 @@ fn set_member(mut c: Cell, key: str, kid: u64) {
 }
 
 /// Sets the value at the path `name` to the JSON text `value`, which must already be valid.
-pub fn Tree.set(mut t: Tree, name: str, value: str) fails { BadPath, morhttp.json.Bad } {
-    let nodes = morhttp.json.parse(value)?
+pub fn Tree.set(mut t: Tree, name: str, value: str) fails { BadPath, httpie.json.Bad } {
+    let nodes = httpie.json.parse(value)?
     let steps = parse_path(name)?
     if t.cells.len() == 0 { let _ = t.add(container(steps[0])) }
     let cursor: u64 = 0
@@ -237,13 +241,15 @@ fn write(t: Tree, i: u64, mut out: std.bytes.Bytes) {
     let kind = t.cells[i].kind
     if kind == 0 { out.push_str(t.cells[i].raw); return }
     out.push_byte(kind)
-    for k in 0..t.cells[i].kids.len() {
+    let fixed = t.cells[i].fixed
+    let count = if fixed { t.cells[i].shown.len() } else { t.cells[i].kids.len() }
+    for k in 0..count {
         if k > 0 { out.push_str(", ") }
         if kind == '{' {
-            out.push_str(morhttp.json.quote(t.cells[i].keys[k]))
+            out.push_str(httpie.json.quote(if fixed { t.cells[i].shown_keys[k].clone() } else { t.cells[i].keys[k].clone() }))
             out.push_str(": ")
         }
-        write(t, t.cells[i].kids[k], mut out)
+        write(t, if fixed { t.cells[i].shown[k] } else { t.cells[i].kids[k] }, mut out)
     }
     out.push_byte(if kind == '{' { '}' } else { ']' })
 }
@@ -251,6 +257,6 @@ fn write(t: Tree, i: u64, mut out: std.bytes.Bytes) {
 /// The whole body on one line, or nothing if no value was set.
 pub fn Tree.text(t: Tree) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    if t.cells.len() > 0 { write(t, 0, mut out) }
+    if t.cells.len() > 0 && t.cells[0].kids.len() > 0 { write(t, 0, mut out) }
     out
 }

@@ -1,0 +1,544 @@
+/// httpie-blood's addition to Blood's TLS client: TLS 1.2 (RFC 5246) for servers without 1.3. Only
+/// forward secret key exchange (ECDHE, RFC 8422) with authenticated ciphers (RFC 5288, RFC 7905),
+/// no resumption, no renegotiation. Certificates are checked by the same code as for TLS 1.3.
+namespace httpie.tls
+
+/// Why a TLS 1.2 connection failed. `cert` is set if the certificate was refused.
+pub struct OldFault { pub why: str, pub cert: Option<CertError> = .None, pub alert: Option<u8> = .None }
+
+/// The same as an error of the TLS 1.3 client.
+pub fn OldFault.error(f: OldFault) -> Error {
+    if f.cert is .Some(fault) { return Error.Cert { fault, depth: 0 } }
+    if f.alert is .Some(code) { return Error.Alert { code, at: Phase.ServerHello } }
+    Error.Old { why: f.why.clone() }
+}
+
+priv fn old_bad(why: str) -> OldFault { OldFault { why: why.clone() } }
+
+priv struct OldSuite { code: u16, name: str, ecdsa: bool, aead: AeadAlg, hash: HashAlg }
+
+/// The cipher suites, best first, with OpenSSL's names.
+priv fn old_suites() -> Vec<OldSuite> {
+    [
+        OldSuite { code: 0xc02c, name: "ECDHE-ECDSA-AES256-GCM-SHA384", ecdsa: true, aead: .Aes256Gcm, hash: .Sha384 },
+        OldSuite { code: 0xc030, name: "ECDHE-RSA-AES256-GCM-SHA384", ecdsa: false, aead: .Aes256Gcm, hash: .Sha384 },
+        OldSuite { code: 0xc02b, name: "ECDHE-ECDSA-AES128-GCM-SHA256", ecdsa: true, aead: .Aes128Gcm, hash: .Sha256 },
+        OldSuite { code: 0xc02f, name: "ECDHE-RSA-AES128-GCM-SHA256", ecdsa: false, aead: .Aes128Gcm, hash: .Sha256 },
+        OldSuite { code: 0xcca9, name: "ECDHE-ECDSA-CHACHA20-POLY1305", ecdsa: true, aead: .ChaCha20Poly1305, hash: .Sha256 },
+        OldSuite { code: 0xcca8, name: "ECDHE-RSA-CHACHA20-POLY1305", ecdsa: false, aead: .ChaCha20Poly1305, hash: .Sha256 },
+    ]
+}
+
+/// The suites an OpenSSL cipher string selects, in its order.
+pub fn old_select(text: str) -> Vec<u16> {
+    let all = old_suites()
+    let out: Vec<u16> = []
+    let killed: Vec<u16> = []
+    for raw in std.text.replace(std.text.replace(text, ",", ":"), " ", ":").split(":") {
+        let w = raw.clone()
+        if w.len() == 0 || w.starts_with("@") { continue }
+        let mark = w.byte(0)
+        if mark == '!' || mark == '-' || mark == '+' { w = w[1..].clone() }
+        for s in all {
+            let fits = true
+            if s.name != w {
+                for part in w.split("+") {
+                    let one = match part.clone() {
+                        "ALL" | "DEFAULT" | "HIGH" | "COMPLEMENTOFDEFAULT" | "ECDHE" | "EECDH" | "kECDHE" | "kEECDH" | "TLSv1.2" | "AEAD" => true,
+                        "ECDSA" | "aECDSA" => s.ecdsa,
+                        "aRSA" => !s.ecdsa,
+                        "AES" | "AESGCM" => !(s.aead is .ChaCha20Poly1305),
+                        "AES128" => s.aead is .Aes128Gcm,
+                        "AES256" => s.aead is .Aes256Gcm,
+                        "CHACHA20" => s.aead is .ChaCha20Poly1305,
+                        _ => false,
+                    }
+                    if !one { fits = false }
+                }
+            }
+            if !fits { continue }
+            let at: Option<u64> = .None
+            for i in 0..out.len() { if out[i] == s.code { at = .Some(i) } }
+            if mark == '!' { killed.push(s.code) }
+            if mark == '!' || mark == '-' || mark == '+' {
+                if at is .Some(_) { let kept: Vec<u16> = []; for c in out { if c != s.code { kept.push(c) } }; out = kept }
+                if mark == '+' && at is .Some(_) { out.push(s.code) }
+            } else if at is .None && !killed.contains(s.code) { out.push(s.code) }
+        }
+    }
+    out
+}
+
+/// One direction of the record protection.
+priv struct OldHalf { alg: AeadAlg, key: [u8; 32], iv: [u8; 12], seq: u64 = 0 }
+
+priv fn OldHalf.nonce(h: OldHalf, explicit: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = h.iv
+    if h.alg is .ChaCha20Poly1305 {
+        for i in 0..8u64 { n[4 + i] = n[4 + i] ^ ((h.seq >> (56 - 8 * i)) & 255).to_u8() }
+    } else { for i in 0..8u64 { n[4 + i] = explicit[i] } }
+    n
+}
+
+priv fn OldHalf.about(h: OldHalf, kind: u8, len: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    for i in 0..8u64 { a[i] = ((h.seq >> (56 - 8 * i)) & 255).to_u8() }
+    a[8] = kind
+    a[9] = 3
+    a[10] = 3
+    a[11] = (len >> 8).to_u8()
+    a[12] = (len & 255).to_u8()
+    a
+}
+
+priv fn OldHalf.seal(mut h: OldHalf, kind: u8, plain: [u8], mut out: std.bytes.Bytes) {
+    let explicit: [u8; 8] = [0; 8]
+    for i in 0..8u64 { explicit[i] = ((h.seq >> (56 - 8 * i)) & 255).to_u8() }
+    let body = std.bytes.Bytes.with_capacity(plain.len + 32)
+    if !(h.alg is .ChaCha20Poly1305) { body.push_bytes(explicit) }
+    let k = AeadKey.new(h.alg, h.key[0..h.alg.key_len()])
+    k.seal(h.nonce(explicit), h.about(kind, plain.len), plain, mut body)
+    k.wipe()
+    h.seq += 1
+    out.push_byte(kind)
+    push_be16(mut out, 0x0303)
+    push_be16(mut out, body.len().to_u16())
+    out.push_bytes(body.view_of())
+}
+
+priv fn OldHalf.open(mut h: OldHalf, kind: u8, sealed: [u8], mut out: std.bytes.Bytes) fails { OldFault } {
+    let chacha = h.alg is .ChaCha20Poly1305
+    let skip: u64 = if chacha { 0 } else { 8 }
+    if sealed.len < skip + 16 { fail old_bad("[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] decryption failed or bad record mac") }
+    let k = AeadKey.new(h.alg, h.key[0..h.alg.key_len()])
+    let nonce = h.nonce(sealed[0..skip])
+    let ok = try { k.open(nonce, h.about(kind, sealed.len - skip - 16), sealed[skip..], mut out)?; true } catch { BadTag { .. } => false }
+    k.wipe()
+    h.seq += 1
+    if !ok { fail old_bad("[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] decryption failed or bad record mac") }
+}
+
+@derive(Eq, Copy)
+priv enum OldStep { Hello, Certificate, KeyExchange, Request, Done, Change, Finished, Open }
+
+/// The client's side of a TLS 1.2 connection. It does no input or output: `take` gets the
+/// server's bytes, and what is in `out` has to be sent.
+pub struct Old {
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv host: str
+    priv name: ServerName
+    priv roots: TrustStore
+    priv insecure: bool
+    priv identity: Option<ClientIdentity>
+    priv now: std.time.Timestamp
+    priv seed: [u8; 32]
+    /// Whether the server refused TLS 1.3 on this attempt's predecessor (RFC 8446 §4.1.3).
+    priv fell_back: bool
+    priv offered: Vec<u16>
+    priv step: OldStep = OldStep.Hello
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Handshake messages may span records.
+    priv flight: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv client_random: [u8; 32] = [0; 32]
+    priv server_random: [u8; 32] = [0; 32]
+    priv suite: Option<OldSuite> = .None
+    priv extended: bool = false
+    priv leaf: Vec<u8> = []
+    priv key: Option<PublicKey> = .None
+    priv group: Group = Group.X25519
+    priv share: Vec<u8> = []
+    priv wanted: Option<Vec<u16>> = .None
+    priv master: [u8; 48] = [0; 48]
+    priv send: Option<OldHalf> = .None
+    priv recv: Option<OldHalf> = .None
+    priv next: Option<OldHalf> = .None
+    pub ended: bool = false
+}
+
+/// P_hash of RFC 5246 §5, over the label and both parts of the seed.
+priv fn old_prf(alg: HashAlg, secret: [u8], label: str, one: [u8], two: [u8], mut out: [u8]) {
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(label)
+    seed.push_bytes(one)
+    seed.push_bytes(two)
+    let n = alg.len()
+    let a = std.slice.to_vec(seed.view_of())
+    let at: u64 = 0
+    while at < out.len {
+        let buf: [u8; 64] = [0; 64]
+        hmac_into(alg, secret, a, mut buf[0..n])
+        a = std.slice.to_vec(buf[0..n])
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(a)
+        data.push_bytes(seed.view_of())
+        hmac_into(alg, secret, data.view_of(), mut buf[0..n])
+        for i in 0..n { if at + i < out.len { out[at + i] = buf[i] } }
+        zeroize_bytes(mut buf)
+        at += n
+    }
+}
+
+pub fn Old.start(move cfg: ClientConfig, host: str, ciphers: Vec<u16>, fell_back: bool, seed: [u8; 32], now: std.time.Timestamp) -> Old {
+    let ClientConfig { server_name, roots, insecure, identity, .. } = cfg
+    let offered = ciphers.clone()
+    if offered.len() == 0 { for s in old_suites() { offered.push(s.code) } }
+    let o = Old { host: host.clone(), name: server_name, roots, insecure, identity, now, seed, fell_back, offered }
+    o.client_random = seed_bytes(seed, "client random")
+    let m = std.bytes.Bytes.new()
+    m.push_byte(1)
+    let body = hs_open_len(mut m, 3)
+    push_be16(mut m, 0x0303)
+    m.push_bytes(o.client_random)
+    m.push_byte(0)
+    push_be16(mut m, (o.offered.len() * 2).to_u16())
+    for c in o.offered { push_be16(mut m, c) }
+    m.push_byte(1)
+    m.push_byte(0)
+    let exts = hs_open_len(mut m, 2)
+    if !looks_like_ipv4(host) && !host.contains(":") {
+        push_be16(mut m, 0)
+        push_be16(mut m, (host.len() + 5).to_u16())
+        push_be16(mut m, (host.len() + 3).to_u16())
+        m.push_byte(0)
+        push_be16(mut m, host.len().to_u16())
+        m.push_str(host)
+    }
+    m.push_bytes([0u8, 10, 0, 6, 0, 4, 0, 29, 0, 23]) // supported_groups: x25519, secp256r1
+    m.push_bytes([0u8, 11, 0, 2, 1, 0]) // ec_point_formats: uncompressed
+    m.push_bytes([0u8, 13, 0, 20, 0, 18, 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]) // signature_algorithms
+    m.push_bytes([0u8, 16, 0, 11, 0, 9, 8])
+    m.push_str("http/1.1")
+    m.push_bytes([0u8, 23, 0, 0]) // extended_master_secret (RFC 7627)
+    m.push_bytes([0xffu8, 1, 0, 1, 0]) // renegotiation_info (RFC 5746)
+    hs_close_len(mut m, exts, 2)
+    hs_close_len(mut m, body, 3)
+    o.say(m.view_of())
+    o
+}
+
+/// Sends one handshake message, protected once the keys are in use.
+priv fn Old.say(mut o: Old, msg: [u8]) {
+    o.transcript.push_bytes(msg)
+    if o.send is .Some(old) {
+        let h = old
+        h.seal(22, msg, mut o.out)
+        o.send = .Some(h)
+        return
+    }
+    let at: u64 = 0
+    while at < msg.len {
+        let end = std.num.min(at + 16384, msg.len)
+        o.out.push_byte(22)
+        push_be16(mut o.out, 0x0303)
+        push_be16(mut o.out, (end - at).to_u16())
+        o.out.push_bytes(msg[at..end])
+        at = end
+    }
+}
+
+pub fn Old.is_open(o: Old) -> bool { o.step == OldStep.Open }
+
+/// Protects `data` into `out`.
+pub fn Old.write(mut o: Old, data: [u8]) {
+    let h = o.send ?? return
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(at + 16384, data.len)
+        h.seal(23, data[at..end], mut o.out)
+        at = end
+    }
+    o.send = .Some(h)
+}
+
+/// Tells the server that nothing more comes.
+pub fn Old.bye(mut o: Old) {
+    let h = o.send ?? return
+    h.seal(21, [1u8, 0], mut o.out)
+    o.send = .Some(h)
+}
+
+/// Takes bytes from the server. Application data goes to `plain`.
+pub fn Old.take(mut o: Old, data: [u8], mut plain: std.bytes.Bytes) fails { OldFault } {
+    o.rx.push_bytes(data)
+    let at: u64 = 0
+    while o.rx.len() - at >= 5 && !o.ended {
+        let head: [u8; 5] = [0; 5]
+        for i in 0..5u64 { head[i] = o.rx.view_of()[at + i] }
+        let size = be16(head, 3).to_u64()
+        if head[0] < 20 || head[0] > 23 || head[1] != 3 || (head[2] != 3 && (head[0] != 21 || o.recv is .Some(_))) { fail old_bad("[SSL: WRONG_VERSION_NUMBER] wrong version number") }
+        if size > 16384 + 2048 { fail old_bad("[SSL: ENCRYPTED_LENGTH_TOO_LONG] encrypted length too long") }
+        if o.rx.len() - at < 5 + size { break }
+        let raw = std.slice.to_vec(o.rx.view_of()[at + 5..at + 5 + size])
+        at += 5 + size
+        if o.recv is .Some(old) {
+            let h = old
+            let clear = std.bytes.Bytes.new()
+            h.open(head[0], raw, mut clear)?
+            o.recv = .Some(h)
+            if clear.len() > 16384 { fail old_bad("[SSL: DATA_LENGTH_TOO_LONG] data length too long") }
+            if head[0] == 23 {
+                if o.step != OldStep.Open { fail old_bad("[SSL: UNEXPECTED_MESSAGE] unexpected message") }
+                plain.push_bytes(clear.view_of())
+                continue
+            }
+            raw = clear.into_vec()
+        }
+        o.record(head[0], raw)?
+    }
+    if at > 0 {
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(o.rx.view_of()[at..])
+        o.rx = left
+    }
+}
+
+priv fn Old.record(mut o: Old, kind: u8, raw: [u8]) fails { OldFault } {
+    match kind {
+        21 => {
+            if raw.len != 2 { fail old_bad("[SSL: BAD_ALERT] bad alert") }
+            if raw[1] == 0 { o.ended = true; return }
+            if raw[0] == 1 { return }
+            fail OldFault { why: "", alert: .Some(raw[1]) }
+        },
+        20 => {
+            if o.step != OldStep.Change || raw.len != 1 || raw[0] != 1 || o.flight.len() > 0 { fail old_bad("[SSL: CCS_RECEIVED_EARLY] ccs received early") }
+            o.recv = o.next
+            o.next = .None
+            o.step = OldStep.Finished
+        },
+        22 => {
+            // After the handshake a server can only ask for a new one, which is declined by silence.
+            if o.step == OldStep.Open { return }
+            o.flight.push_bytes(raw)
+            while o.flight.len() >= 4 {
+                let size = be24(o.flight.view_of(), 1).to_u64()
+                if size > 262144 { fail old_bad("[SSL: EXCESSIVE_MESSAGE_SIZE] excessive message size") }
+                if o.flight.len() < 4 + size { break }
+                let msg = std.slice.to_vec(o.flight.view_of()[0..4 + size])
+                let left = std.bytes.Bytes.new()
+                left.push_bytes(o.flight.view_of()[4 + size..])
+                o.flight = left
+                o.message(msg)?
+            }
+        },
+        _ => fail old_bad("[SSL: UNEXPECTED_RECORD] unexpected record"),
+    }
+}
+
+/// Cuts a value with a length of `width` bytes out of `d` at `at`: where it starts and ends.
+priv fn old_vec(d: [u8], at: u64, width: u64) -> (u64, u64) fails { OldFault } {
+    if at + width > d.len { fail old_bad("[SSL: LENGTH_MISMATCH] length mismatch") }
+    let n = be_uint(d, at, width)
+    if at + width + n > d.len { fail old_bad("[SSL: LENGTH_MISMATCH] length mismatch") }
+    (at + width, at + width + n)
+}
+
+priv fn Old.message(mut o: Old, msg: [u8]) fails { OldFault } {
+    let kind = msg[0]
+    if kind == 0 { return }
+    let step = o.step
+    match kind {
+        2 => if step == OldStep.Hello { o.on_hello(msg)? } else { fail old_unexpected() },
+        11 => if step == OldStep.Certificate { o.on_certificate(msg)? } else { fail old_unexpected() },
+        22 => if step != OldStep.KeyExchange { fail old_unexpected() }, // certificate status, not asked for
+        12 => if step == OldStep.KeyExchange { o.on_exchange(msg)? } else { fail old_unexpected() },
+        13 => if step == OldStep.Request { o.on_request(msg)? } else { fail old_unexpected() },
+        14 => {
+            if (step != OldStep.Request && step != OldStep.Done) || msg.len != 4 { fail old_unexpected() }
+            o.transcript.push_bytes(msg)
+            o.answer()?
+            return
+        },
+        4 => if step != OldStep.Change { fail old_unexpected() }, // a ticket, which is not used
+        20 => if step == OldStep.Finished { o.on_finished(msg)? } else { fail old_unexpected() },
+        _ => fail old_unexpected(),
+    }
+    o.transcript.push_bytes(msg)
+}
+
+priv fn old_unexpected() -> OldFault { old_bad("[SSL: UNEXPECTED_MESSAGE] unexpected message") }
+
+priv fn Old.on_hello(mut o: Old, m: [u8]) fails { OldFault } {
+    if m.len < 4 + 2 + 32 + 1 { fail old_bad("[SSL: LENGTH_MISMATCH] length mismatch") }
+    if be16(m, 4) != 0x0303 { fail old_bad("[SSL: UNSUPPORTED_PROTOCOL] unsupported protocol") }
+    for i in 0..32u64 { o.server_random[i] = m[6 + i] }
+    // A server that knows TLS 1.3 marks its random number, so an attacker cannot force 1.2.
+    if o.fell_back && std.bytes.eq(o.server_random[24..32], "DOWNGRD\u{1}") { fail old_bad("[SSL: INAPPROPRIATE_FALLBACK] inappropriate fallback") }
+    let (_, id_end) = old_vec(m, 38, 1)?
+    if id_end + 3 > m.len { fail old_bad("[SSL: LENGTH_MISMATCH] length mismatch") }
+    let code = be16(m, id_end)
+    if !o.offered.contains(code) || m[id_end + 2] != 0 { fail old_bad("[SSL: WRONG_CIPHER_RETURNED] wrong cipher returned") }
+    for s in old_suites() { if s.code == code { o.suite = .Some(s.clone()) } }
+    if id_end + 3 < m.len {
+        let (at, end) = old_vec(m, id_end + 3, 2)?
+        let i = at
+        while i < end {
+            let kind = be_uint(m, i, 2)
+            let (from, to) = old_vec(m, i + 2, 2)?
+            if kind == 23 { o.extended = true }
+            if kind == 0xff01 && (to - from != 1 || m[from] != 0) { fail old_bad("[SSL: RENEGOTIATION_MISMATCH] renegotiation mismatch") }
+            i = to
+        }
+    }
+    o.step = OldStep.Certificate
+}
+
+priv fn Old.on_certificate(mut o: Old, m: [u8]) fails { OldFault } {
+    let (at, end) = old_vec(m, 4, 3)?
+    let certs: Vec<std.bytes.Span> = []
+    let i = at
+    while i < end {
+        let (from, to) = old_vec(m, i, 3)?
+        if to == from || certs.len() >= HS_MAX_CERTS { fail old_bad("[SSL: BAD_CERTIFICATE] bad certificate") }
+        certs.push(std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() })
+        i = to
+    }
+    if certs.len() == 0 { fail old_bad("[SSL: NO_CERTIFICATES_RETURNED] no certificates returned") }
+    let der = span_bytes(m, certs[0])
+    o.leaf = std.slice.to_vec(der)
+    o.key = if o.insecure { x509_loose_key(der) } else {
+        try { .Some(hs_judge_chain(o.roots, m, certs, o.name, o.now)?.leaf.key) } catch { CertRejected { fault, .. } => fail OldFault { why: "", cert: .Some(fault) } }
+    }
+    if o.key is .None { fail OldFault { why: "", cert: .Some(CertError.UnsupportedKey) } }
+    o.step = OldStep.KeyExchange
+}
+
+priv fn Old.on_exchange(mut o: Old, m: [u8]) fails { OldFault } {
+    if m.len < 4 + 4 || m[4] != 3 { fail old_bad("[SSL: WRONG_CURVE] wrong curve") }
+    o.group = match be16(m, 5) { 29 => Group.X25519, 23 => Group.Secp256r1, _ => fail old_bad("[SSL: WRONG_CURVE] wrong curve") }
+    let (from, to) = old_vec(m, 7, 1)?
+    o.share = std.slice.to_vec(m[from..to])
+    if to + 2 > m.len { fail old_bad("[SSL: LENGTH_MISMATCH] length mismatch") }
+    let code = be16(m, to)
+    let (sig, end) = old_vec(m, to + 2, 2)?
+    let key = o.key ?? fail old_unexpected()
+    let s = o.suite.clone() ?? fail old_unexpected()
+    let is_rsa = key is PublicKey.Rsa { .. }
+    let alg: SigAlg = match code {
+        0x0403 => SigAlg.Ecdsa { hash: HashAlg.Sha256 },
+        0x0503 => SigAlg.Ecdsa { hash: HashAlg.Sha384 },
+        0x0807 => SigAlg.Ed25519,
+        0x0401 => SigAlg.RsaPkcs1 { hash: HashAlg.Sha256 },
+        0x0501 => SigAlg.RsaPkcs1 { hash: HashAlg.Sha384 },
+        0x0601 => SigAlg.RsaPkcs1 { hash: HashAlg.Sha512 },
+        0x0804 => SigAlg.RsaPss { hash: HashAlg.Sha256 },
+        0x0805 => SigAlg.RsaPss { hash: HashAlg.Sha384 },
+        0x0806 => SigAlg.RsaPss { hash: HashAlg.Sha512 },
+        _ => fail old_bad("[SSL: WRONG_SIGNATURE_TYPE] wrong signature type"),
+    }
+    let ec_code = code == 0x0403 || code == 0x0503 || code == 0x0807
+    if is_rsa == s.ecdsa || is_rsa == ec_code || end != m.len { fail old_bad("[SSL: WRONG_SIGNATURE_TYPE] wrong signature type") }
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(o.client_random)
+    signed.push_bytes(o.server_random)
+    signed.push_bytes(m[4..to])
+    try { verify_signature(alg, key, o.leaf, signed.view_of(), m[sig..end])? } catch { BadSignature { .. } => fail old_bad("[SSL: BAD_SIGNATURE] bad signature") }
+    o.step = OldStep.Request
+}
+
+priv fn Old.on_request(mut o: Old, m: [u8]) fails { OldFault } {
+    let (_, types) = old_vec(m, 4, 1)?
+    let (from, to) = old_vec(m, types, 2)?
+    let all: Vec<u16> = []
+    let i = from
+    while i + 1 < to { all.push(be16(m, i)); i += 2 }
+    let _ = old_vec(m, to, 2)?
+    o.wanted = .Some(all)
+    o.step = OldStep.Done
+}
+
+priv fn Old.digest(o: Old, mut out: [u8]) { hash_into((o.suite.clone() ?? old_suites()[0].clone()).hash, o.transcript.view_of(), mut out) }
+
+/// The client's second flight: certificate, key exchange, proof of the certificate's key, Finished.
+priv fn Old.answer(mut o: Old) fails { OldFault } {
+    let s = o.suite.clone() ?? fail old_unexpected()
+    let n = s.hash.len()
+    let scheme: Option<SigScheme> = .None
+    if o.wanted is .Some(wanted) {
+        let m = std.bytes.Bytes.new()
+        m.push_byte(11)
+        let body = hs_open_len(mut m, 3)
+        let list = hs_open_len(mut m, 3)
+        if o.identity is .Some(id) {
+            for code in hs_identity_codes(id.kind) { if scheme is .None && wanted.contains(code) { scheme = SigScheme.from_code(code) } }
+            if scheme is .None { fail old_bad("[SSL: NO_SHARED_SIGNATURE_ALGORITHMS] no shared signature algorithms") }
+            for der in id.chain {
+                let one = hs_open_len(mut m, 3)
+                m.push_bytes(der.view_of())
+                hs_close_len(mut m, one, 3)
+            }
+        }
+        hs_close_len(mut m, list, 3)
+        hs_close_len(mut m, body, 3)
+        o.say(m.view_of())
+    }
+
+    let k: [u8; 32] = [0; 32]
+    hs_private_into(o.seed, o.group, ConnectionRole.Client, mut k)
+    let e = std.bytes.Bytes.new()
+    e.push_byte(16)
+    let body = hs_open_len(mut e, 3)
+    let point = hs_open_len(mut e, 1)
+    hs_push_share(k, o.group, mut e)
+    hs_close_len(mut e, point, 1)
+    hs_close_len(mut e, body, 3)
+    let shared = Secret32.from_array([0u8; 32])
+    let agreed = try { hs_shared_into(mut k, o.group, o.share, mut shared)?; true } catch { RuleBroken { .. } => false }
+    if !agreed { shared.wipe(); fail old_bad("[SSL: BAD_KEY_SHARE] bad key share") }
+    o.say(e.view_of())
+    let secret: [u8; 32] = shared.expose()
+    shared.wipe()
+    if o.extended {
+        let h: [u8; 64] = [0; 64]
+        o.digest(mut h[0..n])
+        old_prf(s.hash, secret, "extended master secret", h[0..n], "", mut o.master)
+    } else { old_prf(s.hash, secret, "master secret", o.client_random, o.server_random, mut o.master) }
+    zeroize_bytes(mut secret)
+
+    if scheme is .Some(way) && o.identity is .Some(id) {
+        let m = std.bytes.Bytes.new()
+        m.push_byte(15)
+        let whole = hs_open_len(mut m, 3)
+        push_be16(mut m, way.code())
+        let sig = hs_open_len(mut m, 2)
+        try { sign_scheme_raw_into(id.kind, id.secret.view_of(), way, o.transcript.view_of(), id.seed, mut m)? } catch { BadSignature { .. } => fail old_bad("[SSL: INTERNAL_ERROR] internal error") }
+        hs_close_len(mut m, sig, 2)
+        hs_close_len(mut m, whole, 3)
+        o.say(m.view_of())
+    }
+
+    let size = s.aead.key_len()
+    let iv: u64 = if s.aead is .ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    old_prf(s.hash, o.master, "key expansion", o.server_random, o.client_random, mut block[0..2 * (size + iv)])
+    let mine = OldHalf { alg: s.aead, key: [0; 32], iv: [0; 12] }
+    let theirs = OldHalf { alg: s.aead, key: [0; 32], iv: [0; 12] }
+    for i in 0..size { mine.key[i] = block[i]; theirs.key[i] = block[size + i] }
+    for i in 0..iv { mine.iv[i] = block[2 * size + i]; theirs.iv[i] = block[2 * size + iv + i] }
+    zeroize_bytes(mut block)
+    o.out.push_bytes([20u8, 3, 3, 0, 1, 1])
+    o.send = .Some(mine)
+    o.next = .Some(theirs)
+    let f = std.bytes.Bytes.new()
+    f.push_bytes([20u8, 0, 0, 12])
+    let h: [u8; 64] = [0; 64]
+    let proof: [u8; 12] = [0; 12]
+    o.digest(mut h[0..n])
+    old_prf(s.hash, o.master, "client finished", h[0..n], "", mut proof)
+    f.push_bytes(proof)
+    o.say(f.view_of())
+    o.step = OldStep.Change
+}
+
+priv fn Old.on_finished(mut o: Old, m: [u8]) fails { OldFault } {
+    let s = o.suite.clone() ?? fail old_unexpected()
+    let h: [u8; 64] = [0; 64]
+    let proof: [u8; 12] = [0; 12]
+    o.digest(mut h[0..s.hash.len()])
+    old_prf(s.hash, o.master, "server finished", h[0..s.hash.len()], "", mut proof)
+    if m.len != 16 || !std.crypto.ct_eq(m[4..16], proof) { fail old_bad("[SSL: DIGEST_CHECK_FAILED] digest check failed") }
+    zeroize_bytes(mut o.master)
+    o.transcript = std.bytes.Bytes.new()
+    o.step = OldStep.Open
+}

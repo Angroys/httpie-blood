@@ -1,0 +1,623 @@
+/// The command line of `http`, read the way Python's argparse reads it.
+namespace httpie.args
+
+pub struct Usage {
+    /// The option at fault as the usage line shows it, with its choices, or nothing.
+    pub option: str = ""
+    pub choices: str = ""
+    pub why: str
+    /// The Python error behind it, which --traceback shows instead.
+    pub raised: str = ""
+}
+
+/// A mistake that ends HTTPie with a Python traceback: only its last line is kept.
+pub struct Crash { pub why: str }
+
+pub struct Args {
+    /// `json`, `form`, `multipart` or nothing.
+    pub request_type: str = ""
+    pub boundary: Option<str> = .None
+    pub raw: Option<str> = .None
+    pub compress: u64 = 0
+    pub prettify: Option<str> = .None
+    pub style: str = "auto"
+    pub format_options: Vec<str> = []
+    pub response_charset: Option<str> = .None
+    pub response_mime: Option<str> = .None
+    pub output_options: Option<str> = .None
+    pub output_options_history: Option<str> = .None
+    pub verbose: u64 = 0
+    pub all: bool = false
+    pub stream: bool = false
+    pub output_file: Option<str> = .None
+    pub download: bool = false
+    pub download_resume: bool = false
+    pub quiet: u64 = 0
+    pub session: Option<str> = .None
+    pub session_read_only: Option<str> = .None
+    pub auth: Option<str> = .None
+    pub auth_type: Option<str> = .None
+    pub ignore_netrc: bool = false
+    pub offline: bool = false
+    pub proxy: Vec<(str, str)> = []
+    pub follow: bool = false
+    pub max_redirects: i64 = 30
+    pub max_headers: i64 = 0
+    pub timeout: f64 = 0.0
+    pub check_status: bool = false
+    pub path_as_is: bool = false
+    pub chunked: bool = false
+    pub verify: str = "yes"
+    pub ssl_version: Option<str> = .None
+    pub ciphers: Option<str> = .None
+    pub cert: Option<str> = .None
+    pub cert_key: Option<str> = .None
+    pub cert_key_pass: Option<str> = .None
+    pub ignore_stdin: bool = false
+    pub traceback: bool = false
+    pub default_scheme: str = "http"
+    pub debug: bool = false
+    /// `help`, `manual` or `version`, which end the program at once.
+    pub show: str = ""
+    pub method: Option<str> = .None
+    pub url: str = ""
+    pub items: Vec<httpie.items.Item> = []
+}
+
+pub struct Known { pub names: Vec<str>, pub dest: str, pub does: str, pub takes: bool, pub value: str }
+
+pub fn known() -> Vec<Known> {
+    let out: Vec<Known> = []
+    let lines = httpie.spec.OPTIONS.clone()
+    for line in lines.split("\n") {
+        if line.len() == 0 { continue }
+        let part: Vec<str> = []
+        let whole = line.clone()
+        for p in whole.split("|") { part.push(p.clone()) }
+        let names: Vec<str> = []
+        let joined = part[0].clone()
+        for n in joined.split(" ") { names.push(n.clone()) }
+        out.push(Known { names, dest: part[1].clone(), does: part[2].clone(), takes: part[3] == "1", value: part[4].clone() })
+    }
+    out
+}
+
+/// The option as messages name it, in the order it was declared.
+fn Known.title(k: Known) -> str { std.text.join(k.names, "/") }
+
+/// The option as the usage line names it, shortest name first.
+fn Known.usage(k: Known) -> str {
+    if k.names.len() == 2 && k.names[1].len() < k.names[0].len() { return "${k.names[1]}/${k.names[0]}" }
+    k.title()
+}
+
+fn choices_of(dest: str) -> Vec<str> {
+    let text = if dest == "prettify" { "all colors format none" }
+        else if dest == "style" { httpie.spec.STYLES.clone() }
+        else if dest == "auth_type" { "basic digest bearer" }
+        else if dest == "ssl_version" { "ssl2.3 tls1 tls1.1 tls1.2" }
+        else { "" }
+    let out: Vec<str> = []
+    for c in text.split(" ") { if c.len() > 0 { out.push(c.clone()) } }
+    out
+}
+
+fn wrong(k: Known, why: str) -> Usage {
+    Usage {
+        option: k.usage()
+        choices: std.text.join(choices_of(k.dest), ", ")
+        why: "argument ${k.title()}: $why"
+    }
+}
+
+/// A string as Python's `repr` shows it.
+pub fn repr(s: str) -> str {
+    let quote: u8 = if httpie.url.first(s, "'") is .Some(_) && httpie.url.first(s, "\"") is .None { '"' } else { '\'' }
+    let out = ""
+    out.push_byte(quote)
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '\\' { out.push("\\\\") }
+        else if u == '\n' { out.push("\\n") }
+        else if u == '\r' { out.push("\\r") }
+        else if u == '\t' { out.push("\\t") }
+        else if u == quote.to_u32() { out.push("\\"); out.push_byte(quote) }
+        else if u < 0x20 || (u >= 0x7f && u < 0xa1) {
+            out.push("\\x")
+            out.push_byte(std.enc.hex_digit_lower((u >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((u & 15).to_u64()))
+        }
+        else { out.push_scalar(u) }
+    }
+    out.push_byte(quote)
+    out
+}
+
+/// How many bytes `a[..]` and `b[..]` share in difflib's sense: the longest common run, then both sides of it.
+fn matching(a: [u8], b: [u8]) -> u64 {
+    let best: u64 = 0
+    let ai: u64 = 0
+    let bi: u64 = 0
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let n: u64 = 0
+            while i + n < a.len() && j + n < b.len() && a[i + n] == b[j + n] { n += 1 }
+            if n > best { best = n; ai = i; bi = j }
+        }
+    }
+    if best == 0 { return 0 }
+    best + matching(a[..ai], b[..bi]) + matching(a[ai + best..], b[bi + best..])
+}
+
+/// The closest choice, if any is at least 60% alike.
+fn closest(value: str, choices: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let score: f64 = 0.0
+    for c in choices {
+        if c.len() + value.len() == 0 { continue }
+        let r = 2.0 * matching(c, value).to_f64() / (c.len() + value.len()).to_f64()
+        if r >= 0.6 && (r > score || (r == score && best is .Some(b) && c > b)) { best = .Some(c.clone()); score = r }
+    }
+    best
+}
+
+fn quoted_choice(c: str) -> str {
+    if c == "pie" { "PieStyle.UNIVERSAL" } else if c == "pie-dark" { "PieStyle.DARK" } else if c == "pie-light" { "PieStyle.LIGHT" } else { c.clone() }
+}
+
+/// The value itself, which for the pie styles is Python's text for a member of an enumeration.
+fn shown_choice(c: str) -> str {
+    let q = quoted_choice(c)
+    if q == c { repr(c) } else { "<$q: ${repr(c)}>" }
+}
+
+pub fn invalid_choice(value: str, choices: Vec<str>) -> str {
+    let shown = ""
+    for c in choices {
+        if shown.len() > 0 { shown.push(", ") }
+        shown.push(repr(quoted_choice(c)))
+    }
+    let hint = if closest(value, choices) is .Some(c) { ", maybe you meant ${shown_choice(c)}?" } else { "" }
+    "invalid choice: ${repr(value)}$hint (choose from $shown)"
+}
+
+/// A number as Python prints it: `10.0`, not `10`.
+pub fn float(n: f64) -> str {
+    let s = "$n"
+    if s.contains(".") || s.contains("e") || s.contains("n") { s } else { "$s.0" }
+}
+
+/// A whole number, or nothing.
+pub fn int(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+fn plain_number(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let t = std.text.trim(s)
+    for i in 0..t.len() {
+        if t.byte(i) == '_' && i > 0 && i + 1 < t.len() && t.byte(i - 1) != '_' { continue }
+        if i == 0 && t.byte(0) == '+' && t.len() > 1 { continue }
+        out.push_byte(t.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+fn is_word(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i) | 32
+        if !((b >= 'a' && b <= 'z') || (s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '-' || s.byte(i) == '_' || s.byte(i) == '.') { return false }
+    }
+    s.len() > 0
+}
+
+pub fn reset(mut a: Args, dest: str) {
+    let d = Args {}
+    match dest {
+        "request_type" => a.request_type = d.request_type.clone(),
+        "boundary" => a.boundary = .None,
+        "raw" => a.raw = .None,
+        "compress" => a.compress = 0,
+        "prettify" => a.prettify = .None,
+        "style" => a.style = "auto",
+        "format_options" => a.format_options = [],
+        "response_charset" => a.response_charset = .None,
+        "response_mime" => a.response_mime = .None,
+        "output_options" => a.output_options = .None,
+        "output_options_history" => a.output_options_history = .None,
+        "verbose" => a.verbose = 0,
+        "all" => a.all = false,
+        "stream" => a.stream = false,
+        "output_file" => a.output_file = .None,
+        "download" => a.download = false,
+        "download_resume" => a.download_resume = false,
+        "quiet" => a.quiet = 0,
+        "session" => a.session = .None,
+        "session_read_only" => a.session_read_only = .None,
+        "auth" => a.auth = .None,
+        "auth_type" => a.auth_type = .None,
+        "ignore_netrc" => a.ignore_netrc = false,
+        "offline" => a.offline = false,
+        "proxy" => a.proxy = [],
+        "follow" => a.follow = false,
+        "max_redirects" => a.max_redirects = 30,
+        "max_headers" => a.max_headers = 0,
+        "timeout" => a.timeout = 0.0,
+        "check_status" => a.check_status = false,
+        "path_as_is" => a.path_as_is = false,
+        "chunked" => a.chunked = false,
+        "verify" => a.verify = "yes",
+        "ssl_version" => a.ssl_version = .None,
+        "ciphers" => a.ciphers = .None,
+        "cert" => a.cert = .None,
+        "cert_key" => a.cert_key = .None,
+        "cert_key_pass" => a.cert_key_pass = .None,
+        "ignore_stdin" => a.ignore_stdin = false,
+        "traceback" => a.traceback = false,
+        "default_scheme" => a.default_scheme = "http",
+        "debug" => a.debug = false,
+        _ => {},
+    }
+}
+
+fn flag(mut a: Args, k: Known) {
+    match k.dest {
+        "request_type" => a.request_type = k.value.clone(),
+        "compress" => a.compress += 1,
+        "format_options" => a.format_options.push(k.value.clone()),
+        "output_options" => a.output_options = .Some(k.value.clone()),
+        "verbose" => a.verbose += 1,
+        "all" => a.all = true,
+        "stream" => a.stream = true,
+        "download" => a.download = true,
+        "download_resume" => a.download_resume = true,
+        "quiet" => a.quiet += 1,
+        "ignore_netrc" => a.ignore_netrc = true,
+        "offline" => a.offline = true,
+        "follow" => a.follow = true,
+        "check_status" => a.check_status = true,
+        "path_as_is" => a.path_as_is = true,
+        "chunked" => a.chunked = true,
+        "ignore_stdin" => a.ignore_stdin = true,
+        "traceback" => a.traceback = true,
+        "debug" => a.debug = true,
+        _ => a.show = k.dest.clone(),
+    }
+}
+
+fn readable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn writable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn value(mut a: Args, k: Known, v: str) needs { std.sys.Fs } fails { Usage } {
+    let choices = choices_of(k.dest)
+    if choices.len() > 0 {
+        let known_value = false
+        for c in choices { if c == v { known_value = true } }
+        if k.dest == "auth_type" { choices = ["basic".clone(), "bearer".clone(), "digest".clone()].to_vec() }
+        if !known_value { fail wrong(k, invalid_choice(v, choices)) }
+    }
+    match k.dest {
+        "boundary" => a.boundary = .Some(v.clone()),
+        "raw" => a.raw = .Some(v.clone()),
+        "prettify" => a.prettify = .Some(v.clone()),
+        "style" => a.style = v.clone(),
+        "format_options" => a.format_options.push(v.clone()),
+        "response_charset" => {
+            if httpie.charset.find(v) is .None { fail wrong(k, "${repr(v)} is not a supported encoding") }
+            a.response_charset = .Some(v.clone())
+        },
+        "response_mime" => {
+            let slashes: u64 = 0
+            for i in 0..v.len() { if v.byte(i) == '/' { slashes += 1 } }
+            if slashes != 1 { fail wrong(k, "${repr(v)} doesn’t look like a mime type; use type/subtype") }
+            a.response_mime = .Some(v.clone())
+        },
+        "output_options" => a.output_options = .Some(v.clone()),
+        "output_options_history" => a.output_options_history = .Some(v.clone()),
+        "output_file" => {
+            if v != "-" {
+                try { writable(v)? } catch { e => {
+                    let no = httpie.say.errno(e)
+                    fail wrong(k, "can't open '$v': [Errno $no] ${e.kind.message()}: '$v'")
+                } }
+            }
+            a.output_file = .Some(v.clone())
+        },
+        "session" | "session_read_only" => {
+            if httpie.url.first(v, "/") is .None && !is_word(v) { fail Usage { why: "Session name contains invalid characters." } }
+            if k.dest == "session" { a.session = .Some(v.clone()) } else { a.session_read_only = .Some(v.clone()) }
+        },
+        "auth" => a.auth = .Some(v.clone()),
+        "auth_type" => a.auth_type = .Some(v.clone()),
+        "proxy" => {
+            let i = httpie.items.parse_with(v, [":"]) ?? fail wrong(k, "${repr(v)} is not a valid value")
+            a.proxy.push((i.key.clone(), i.value.clone()))
+        },
+        "max_redirects" | "max_headers" => {
+            let n = std.num.parse_i64(plain_number(v)) ?? fail wrong(k, "invalid int value: ${repr(v)}")
+            if k.dest == "max_redirects" { a.max_redirects = n } else { a.max_headers = n }
+        },
+        "timeout" => a.timeout = std.num.parse_f64(plain_number(v)) ?? fail wrong(k, "invalid float value: ${repr(v)}"),
+        "verify" => a.verify = v.clone(),
+        "ssl_version" => a.ssl_version = .Some(v.clone()),
+        "ciphers" => a.ciphers = .Some(v.clone()),
+        "cert" | "cert_key" => {
+            try { readable(v)? } catch { e => fail wrong(k, "$v: ${e.kind.message()}") }
+            if k.dest == "cert" { a.cert = .Some(v.clone()) } else { a.cert_key = .Some(v.clone()) }
+        },
+        "cert_key_pass" => a.cert_key_pass = .Some(v.clone()),
+        "default_scheme" => a.default_scheme = v.clone(),
+        _ => {},
+    }
+}
+
+/// One reading of an argument as an option: which one (or none), the text after it, and the separator between them.
+struct Match { option: Option<u64>, name: str, sep: Option<str> = .None, value: Option<str> = .None }
+
+struct Names { of: Vec<(str, u64)> }
+
+fn Names.find(n: Names, name: str) -> Option<u64> {
+    for (known_name, i) in n.of { if known_name == name { return .Some(i) } }
+    .None
+}
+
+fn is_negative_number(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' { return false }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == '.' { dots += 1 } else if (b >= '0' && b <= '9') || (b == '_' && i > 1) { digits += 1 } else { return false }
+    }
+    digits > 0 && dots <= 1
+}
+
+/// What `arg` may mean. An empty list says it is no option.
+fn read_option(names: Names, arg: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    if arg.len() < 2 || arg.byte(0) != '-' { return out }
+    if names.find(arg) is .Some(i) { out.push(Match { option: .Some(i), name: arg.clone() }); return out }
+    let eq = httpie.url.first(arg, "=")
+    let head = if eq is .Some(at) { arg[..at].clone() } else { arg.clone() }
+    let tail: Option<str> = if eq is .Some(at) { .Some(arg[at + 1..].clone()) } else { .None }
+    let sep: Option<str> = if eq is .Some(_) { .Some("=") } else { .None }
+    if eq is .Some(_) && names.find(head) is .Some(i) {
+        out.push(Match { option: .Some(i), name: head, sep, value: tail })
+        return out
+    }
+    if arg.byte(1) == '-' {
+        for (name, i) in names.of {
+            if name.starts_with(head) { out.push(Match { option: .Some(i), name: name.clone(), sep: sep.clone(), value: tail.clone() }) }
+        }
+    } else {
+        // The first character after the dash may be more than one byte long.
+        let end: u64 = 2
+        while end < arg.len() && (arg.byte(end) & 0xc0) == 0x80 { end += 1 }
+        if names.find(arg[..end].clone()) is .Some(i) {
+            out.push(Match { option: .Some(i), name: arg[..end].clone(), sep: .Some(""), value: .Some(arg[end..].clone()) })
+        }
+    }
+    if out.len() > 0 || is_negative_number(arg) || httpie.url.first(arg, " ") is .Some(_) { return out }
+    out.push(Match { option: .None, name: arg.clone() })
+    out
+}
+
+struct Reader { a: Args, at: u64 = 0, extras: Vec<str> = [], seen_session: str = "", stage: u64 = 0 }
+
+fn act(mut r: Reader, k: Known, v: Option<str>) needs { std.sys.Fs } fails { Usage } {
+    if v is .Some(text) { value(mut r.a, k, text)? }
+    if k.dest == "session" || k.dest == "session_read_only" {
+        if r.seen_session.len() > 0 && r.seen_session != k.names[0] { fail wrong(k, "not allowed with argument ${r.seen_session}") }
+        r.seen_session = k.names[0].clone()
+    }
+    if v is .None { flag(mut r.a, k) }
+}
+
+/// Handles the option at `r.at`.
+fn option(mut r: Reader, list: Vec<Known>, names: Names, args: Vec<str>, kinds: Vec<u8>, found: Vec<Match>) needs { std.sys.Fs } fails { Usage } {
+    let arg = args[r.at].clone()
+    if found.len() > 1 {
+        let all: Vec<str> = []
+        for m in found { all.push(m.name.clone()) }
+        fail Usage { why: "ambiguous option: $arg could match ${std.text.join(all, ", ")}" }
+    }
+    let m = found[0].clone()
+    let which = m.option ?? {
+        r.extras.push(arg)
+        r.at += 1
+        return
+    }
+    let done: Vec<u64> = []
+    let last: Option<str> = .None
+    let next = r.at + 1
+    while true {
+        let k = list[which].clone()
+        if m.value is .Some(rest) {
+            if k.takes { last = .Some(rest.clone()); done.push(which); break }
+            let short = m.name.byte(1) != '-'
+            if !short || rest.len() == 0 || m.sep == .Some("=") || rest.byte(0) == '-' { fail wrong(k, "ignored explicit argument ${repr(rest)}") }
+            done.push(which)
+            let end: u64 = 1
+            while end < rest.len() && (rest.byte(end) & 0xc0) == 0x80 { end += 1 }
+            let name = "-${rest[..end].clone()}"
+            if names.find(name) is .Some(i) {
+                which = i
+                let more = rest[end..].clone()
+                m = if more.len() == 0 { Match { option: .Some(i), name } }
+                    else if more.byte(0) == '=' { Match { option: .Some(i), name, sep: .Some("="), value: .Some(more[1..].clone()) } }
+                    else { Match { option: .Some(i), name, sep: .Some(""), value: .Some(more) } }
+            } else { r.extras.push("-$rest"); break }
+        } else {
+            if k.takes {
+                if next >= args.len() || kinds[next] != 'A' { fail wrong(k, "expected one argument") }
+                last = .Some(args[next].clone())
+                next += 1
+            }
+            done.push(which)
+            break
+        }
+    }
+    for i in 0..done.len() {
+        let k = list[done[i]].clone()
+        let v: Option<str> = if i + 1 == done.len() && k.takes { last.clone() } else { .None }
+        act(mut r, k, v)?
+        if r.a.show.len() > 0 { return }
+    }
+    r.at = next
+}
+
+/// Gives the arguments `r.at..end` to METHOD, URL and REQUEST_ITEM as argparse's patterns would.
+fn positionals(mut r: Reader, args: Vec<str>, kinds: Vec<u8>, end: u64) fails { Usage } {
+    let words: u64 = 0
+    for i in r.at..end { if kinds[i] == 'A' { words += 1 } }
+    let before_option = end < args.len()
+    if r.stage == 0 {
+        if words == 0 && end == r.at && before_option { return }
+        r.stage = 1
+        if words >= 2 {
+            while r.at < end && kinds[r.at] == '-' { r.at += 1 }
+            r.a.method = .Some(args[r.at].clone())
+            r.at += 1
+            words -= 1
+        }
+        while r.at < end && kinds[r.at] == '-' { r.at += 1 }
+    }
+    if r.stage == 1 {
+        if words == 0 { return }
+        while kinds[r.at] == '-' { r.at += 1 }
+        r.a.url = args[r.at].clone()
+        r.at += 1
+        while r.at < end && kinds[r.at] == '-' { r.at += 1 }
+        r.stage = 2
+    }
+    if r.stage == 2 {
+        if r.at == end && before_option { return }
+        r.stage = 3
+        while r.at < end {
+            if kinds[r.at] == 'A' {
+                let i = httpie.items.parse(args[r.at]) ?? fail Usage { why: "argument REQUEST_ITEM: ${repr(args[r.at])} is not a valid value" }
+                r.a.items.push(i)
+            }
+            r.at += 1
+        }
+    }
+}
+
+/// Everything up to, but not including, HTTPie's own checks. The unknown arguments come back too.
+pub fn parse(args: Vec<str>) -> (Args, Vec<str>) needs { std.sys.Fs } fails { Usage } {
+    let list = known()
+    let names = Names { of: [] }
+    let order = httpie.spec.ORDER.clone()
+    for name in order.split(" ") {
+        for i in 0..list.len() { for n in list[i].names { if n == name { names.of.push((name.clone(), i)) } } }
+    }
+    let kinds: Vec<u8> = []
+    let found: Vec<Vec<Match>> = []
+    let plain = false
+    let last_option: Option<u64> = .None
+    for i in 0..args.len() {
+        let none: Vec<Match> = []
+        if plain { kinds.push('A'); found.push(none); continue }
+        if args[i] == "--" { kinds.push('-'); found.push(none); plain = true; continue }
+        let m = read_option(names, args[i])
+        if m.len() > 0 { last_option = .Some(i) }
+        kinds.push(if m.len() > 0 { 'O' } else { 'A' })
+        found.push(m)
+    }
+    let r = Reader { a: Args {} }
+    if last_option is .Some(last) {
+        while r.at <= last {
+            let end = r.at
+            while kinds[end] != 'O' { end += 1 }
+            if end > r.at {
+                let from = r.at
+                positionals(mut r, args, kinds, end)?
+                if r.at > from { continue }
+                for i in r.at..end { r.extras.push(args[i].clone()) }
+                r.at = end
+            }
+            option(mut r, list, names, args, kinds, found[r.at].clone())?
+            if r.a.show.len() > 0 { return (r.a.clone(), []) }
+        }
+    }
+    positionals(mut r, args, kinds, args.len())?
+    for i in r.at..args.len() { r.extras.push(args[i].clone()) }
+    if r.stage < 2 { fail Usage { why: "the following arguments are required: URL" } }
+    (r.a.clone(), r.extras.clone())
+}
+
+/// Handles `--no-OPTION` among the unknown arguments, then complains about the rest.
+pub fn apply_no_options(mut a: Args, extras: Vec<str>) fails { Usage } {
+    let list = known()
+    let bad: Vec<str> = []
+    for e in extras {
+        let hit = false
+        if e.starts_with("--no-") {
+            let name = "--${e[5..].clone()}"
+            for k in list { for n in k.names { if n == name && !hit { hit = true; reset(mut a, k.dest) } } }
+        }
+        if !hit { bad.push(e.clone()) }
+    }
+    if bad.len() > 0 { fail Usage { why: "unrecognized arguments: ${std.text.join(bad, " ")}" } }
+}
+
+pub struct Format {
+    pub sort_headers: bool = true
+    pub json: bool = true
+    pub json_indent: u64 = 4
+    pub sort_keys: bool = true
+    pub xml: bool = true
+    pub xml_indent: u64 = 2
+}
+
+fn format_crash(why: str) -> Crash { Crash { why: "argparse.ArgumentTypeError: $why" } }
+
+fn want_bool(v: str, option_text: str) -> bool fails { Crash } {
+    if v == "true" { return true }
+    if v == "false" { return false }
+    let got = if int(v) is .Some(_) { "int" } else { "str" }
+    fail format_crash("invalid value ${repr(v)} in ${repr(option_text)} (expected bool got $got)")
+}
+
+fn want_int(v: str, option_text: str) -> u64 fails { Crash } {
+    let digits = v.len() > 0
+    for i in 0..v.len() { if v.byte(i) < '0' || v.byte(i) > '9' { digits = false } }
+    if digits { return std.num.parse_u64(v) ?? 0 }
+    let got = if v == "true" || v == "false" { "bool" } else { "str" }
+    fail format_crash("invalid value ${repr(v)} in ${repr(option_text)} (expected int got $got)")
+}
+
+pub fn formats(groups: Vec<str>) -> Format fails { Crash } {
+    let f = Format {}
+    for g in groups {
+        let group = g.clone()
+        for typed in group.split(",") {
+            let o = typed.clone()
+            let low = std.text.lower(o)
+            let parts: Vec<str> = []
+            for p in low.split(":") { parts.push(p.clone()) }
+            let path: Vec<str> = []
+            for p in parts[0].split(".") { path.push(p.clone()) }
+            if parts.len() != 2 || path.len() != 2 { fail format_crash("invalid option ${repr(o)}") }
+            let v = parts[1].clone()
+            match parts[0] {
+                "headers.sort" => f.sort_headers = want_bool(v, o)?,
+                "json.format" => f.json = want_bool(v, o)?,
+                "json.indent" => f.json_indent = want_int(v, o)?,
+                "json.sort_keys" => f.sort_keys = want_bool(v, o)?,
+                "xml.format" => f.xml = want_bool(v, o)?,
+                "xml.indent" => f.xml_indent = want_int(v, o)?,
+                _ => fail format_crash("invalid key ${repr(parts[0])}"),
+            }
+        }
+    }
+    f
+}

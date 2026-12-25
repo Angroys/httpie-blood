@@ -1,0 +1,16 @@
+namespace httpie.keyfile
+
+/// A throwaway key made for this test; its passphrase is "secret".
+const LOCKED_BODY: str = "MIHeMEkGCSqGSIb3DQEFDTA8MBsGCSqGSIb3DQEFDDAOBAhPqrT3a3h33wICCAAw\nHQYJYIZIAWUDBAEqBBCZUvuIAFVYsi+Lh6FLR6e1BIGQJpP8syJNb18YvSP2twXz\nmMdNyX64pS+zIYIMll/xirXodc8aZa2RxiusHaLBfwuwigt/nlwCD0m2UUfJuwDa\nTcFMplIkHau8Z757LQGW7G5OXVzz8lg9zujBsO3QBnTNjWmZP43FQffjRMdyoI3v\nazje1rLEDn+32CzJ1KiGvbWcerLm6bF/XduKXG5nusuJ"
+
+fn pem(kind: str, body: str) -> str { "-----BEGIN $kind-----\n$body\n-----END $kind-----\n" }
+
+fn why(pem: str, pass: str) -> str { try { let _ = open(pem, pass)?; "open" } catch { b => b.why } }
+
+test "keys with a passphrase" {
+    let locked = pem("ENCRYPTED PRIVATE KEY", LOCKED_BODY)
+    let key = open(locked, "secret")?
+    assert std.text.from_utf8_lossy(key).contains("PRIVATE KEY-----") && !std.text.from_utf8_lossy(key).contains("ENCRYPTED")
+    assert why(locked, "wrong") != "open" && why(locked, "") != "open"
+    assert why(pem("RSA PRIVATE KEY", "Proc-Type: 4,ENCRYPTED\nDEK-Info: DES-EDE3-CBC,0011223344556677\n\nAAAA"), "x").contains("DES-EDE3-CBC")
+}

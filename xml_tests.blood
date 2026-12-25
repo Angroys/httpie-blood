@@ -1,0 +1,7 @@
+namespace httpie.xml
+
+test "XML is indented, and left alone if it is broken or declares entities" {
+    assert (format("<a><b>1</b><c/></a>", 2) ?? "").contains("<a>\n  <b>1</b>\n  <c/>\n</a>")
+    assert format("<a><b></a>", 2) is .None && format("nope", 2) is .None
+    assert format("<!DOCTYPE a [<!ENTITY x \"xx\"><!ENTITY y \"&x;&x;\">]><a>&y;</a>", 2) is .None
+}

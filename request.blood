@@ -1,360 +1,233 @@
-/// Turns the command line into the exact request to send.
-namespace morhttp.request
-
-pub struct Field { pub name: str, pub value: str }
-
-pub struct Request {
-    pub method: str
-    pub url: morhttp.url.Url
-    /// In the order they are printed.
-    pub fields: Vec<Field>
-    pub body: std.bytes.Bytes
-}
-
-/// `usage` is whether the message should come with the usage text.
-pub struct Refused { pub why: str, pub usage: bool }
+/// The exact request to send: headers in the original's order, body and redirects.
+namespace httpie.request
 
 const JSON_TYPE: str = "application/json"
 const FORM_TYPE: str = "application/x-www-form-urlencoded; charset=utf-8"
 
-pub fn same_name(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        let x = a.byte(i)
-        let y = b.byte(i)
-        if x == y { continue }
-        let low = x | 32
-        if low != (y | 32) || low < 'a' || low > 'z' { return false }
-    }
-    true
+pub struct Request {
+    pub method: str
+    pub url: httpie.url.Url
+    /// `unset` ones are not sent, and nothing is sent in their place.
+    pub fields: Vec<httpie.fields.Field>
+    pub body: httpie.body.Body
 }
 
-pub fn find(fields: Vec<Field>, name: str) -> Option<str> {
-    for f in fields { if same_name(f.name, name) { return .Some(f.value.clone()) } }
+/// `why` starts with the name of the error.
+pub struct Refused { pub why: str }
+
+fn header_error(f: httpie.fields.Field) -> Option<str> {
+    if f.unset { return .None }
+    let bad = f.name.len() == 0
+    for i in 0..f.name.len() {
+        let b = f.name.byte(i)
+        if b == ':' || b == '\r' || b == '\n' || (i == 0 && (b == ' ' || b == '\t')) { bad = true }
+    }
+    if bad { return .Some("InvalidHeader: Invalid leading whitespace, reserved character(s), or return character(s) in header name: ${httpie.args.repr(f.name)}") }
+    for i in 0..f.value.len() {
+        let b = f.value.byte(i)
+        if b == '\r' || b == '\n' || b == 0 { bad = true }
+    }
+    if bad { return .Some("InvalidHeader: Invalid leading whitespace, reserved character(s), or return character(s) in header value: b${httpie.args.repr(f.value)}") }
     .None
 }
 
-fn has(fields: Vec<Field>, name: str) -> bool { find(fields, name) is .Some(_) }
+fn can_skip(name: str) -> bool { httpie.fields.same(name, "Host") || httpie.fields.same(name, "Accept-Encoding") || httpie.fields.same(name, "User-Agent") }
 
-fn without(fields: Vec<Field>, name: str) -> Vec<Field> {
-    let out: Vec<Field> = []
-    for f in fields { if !same_name(f.name, name) { out.push(f.clone()) } }
-    out
-}
-
-/// Puts the value where the old one was, or at the end.
-fn set(mut fields: Vec<Field>, name: str, value: str) {
-    for i in 0..fields.len() {
-        if same_name(fields[i].name, name) {
-            fields[i] = Field { name: name.clone(), value: value.clone() }
-            return
-        }
-    }
-    fields.push(Field { name: name.clone(), value: value.clone() })
-}
-
-/// Adds a repeated header next to the first one.
-fn add(mut fields: Vec<Field>, name: str, value: str) {
-    let out: Vec<Field> = []
-    let at = fields.len()
-    for i in 0..fields.len() { if same_name(fields[i].name, name) { at = i + 1 } }
-    for i in 0..fields.len() {
-        if i == at { out.push(Field { name: name.clone(), value: value.clone() }) }
-        out.push(fields[i].clone())
-    }
-    if at == fields.len() { out.push(Field { name: name.clone(), value: value.clone() }) }
-    fields = out
-}
-
-fn read_file(path: str, orig: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let full = path.clone()
-    if path == "~" || path.starts_with("~/") {
-        if std.sys.Env.var("HOME") is .Some(home) { full = "$home${path[1..].clone()}" }
-    }
-    try { std.bytes.Bytes.from_vec(std.sys.Fs.read(full)?) } catch {
-        e => fail Refused { why: "'$orig': ${e.kind.message()}: '$path'", usage: true }
-    }
-}
-
-fn read_text(path: str, orig: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let data = read_file(path, orig)?
-    data.into_str() ?? fail Refused { why: "'$orig': cannot embed the content of '$path', not a UTF-8 or ASCII-encoded text file", usage: true }
-}
-
-fn trim_newlines(s: str) -> str {
-    let end = s.len()
-    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
-    s[..end].clone()
-}
-
-fn is_json_item(i: morhttp.items.Item) -> bool { i.sep.starts_with(":=") }
-
-/// How Python writes a JSON scalar as text, which is what a form field holds.
-fn form_text(json: str, orig: str) -> str fails { Refused } {
-    let nodes = try { morhttp.json.parse(json)? } catch { b => fail Refused { why: "'$orig': ${b.describe(json)}", usage: true } }
-    let n = nodes[0]
-    let text: view str = json[n.from..n.end]
-    if n.kind == '"' { return morhttp.json.unquote(json, n.from, n.end) }
-    if n.kind == '{' || n.kind == '[' || text == "null" {
-        fail Refused { why: "Cannot use complex JSON value types with --form/--multipart.", usage: true }
-    }
-    if text == "true" { return "True" }
-    if text == "false" { return "False" }
-    let out = std.bytes.Bytes.new()
-    morhttp.json.push_scalar_value(mut out, json, n, true)
-    out.into_str_lossy()
-}
-
-/// A file field's path and the type after `;type=`.
-fn file_parts(value: str) -> (str, str) {
-    if morhttp.url.last(value, ";type=") is .Some(at) { return (value[..at].clone(), value[at + 6..].clone()) }
-    (value.clone(), std.mime.from_path(value) ?? "")
-}
-
-/// A name inside a quoted `Content-Disposition` parameter.
-fn push_quoted(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('"')
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '"' { out.push_str("%22") } else if b == '\r' { out.push_str("%0D") } else if b == '\n' { out.push_str("%0A") } else { out.push_byte(b) }
-    }
-    out.push_byte('"')
-}
-
-fn hex(bytes: Vec<u8>) -> str {
+fn form_body(form: Vec<(str, str)>) -> std.bytes.Bytes {
     let out = ""
-    for b in bytes {
-        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
-        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
-    }
-    out
-}
-
-/// The boundary of a multipart type the user wrote, or a new one.
-fn boundary_for(o: morhttp.options.Options, typed: str) -> str needs { std.sys.Random } fails { Refused } {
-    if o.boundary.len() > 0 { return o.boundary.clone() }
-    if morhttp.url.first(typed, "boundary=") is .Some(at) {
-        let rest: view str = typed[at + 9..]
-        return std.text.trim_matches(rest[..rest.find(";") ?? rest.len()].clone(), "\"")
-    }
-    let noise: Vec<u8> = std.sys.Random.bytes(16) ?? fail Refused { why: "The system gave no random numbers.", usage: false }
-    hex(noise)
-}
-
-fn credentials(o: morhttp.options.Options, u: morhttp.url.Url, stdin_free: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } fails { Refused } {
-    let given = if o.auth is .Some(a) { a.clone() } else if u.user is .Some(a) {
-        if a.contains(":") { a.clone() } else { "$a:" }
-    } else { return .None }
-    if o.auth_type == "bearer" { return .Some("Bearer $given") }
-    if !given.contains(":") {
-        if !stdin_free { fail Refused { why: "Unable to prompt for passwords because --ignore-stdin is set.", usage: true } }
-        let typed = std.sys.Tty.prompt_no_echo("httpie-blood: password for $given@${u.authority()}: ", 4096) ?? fail Refused { why: "Unable to read the password.", usage: false }
-        given = "$given:${typed.into_str_lossy()}"
-    }
-    .Some("Basic ${std.enc.base64_str(given, .Standard)}")
-}
-
-fn build_multipart(o: morhttp.options.Options, boundary: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let out = std.bytes.Bytes.new()
-    for i in o.items {
-        if !i.is_data() { continue }
-        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=")
-        push_quoted(mut out, i.key)
-        if i.sep == "@" {
-            let parts = file_parts(i.value)
-            let data = read_file(parts.0, i.orig)?
-            out.push_str("; filename=")
-            push_quoted(mut out, parts.0[(if morhttp.url.last(parts.0, "/") is .Some(at) { at + 1 } else { 0 })..].clone())
-            if parts.1.len() > 0 { out.push_str("\r\nContent-Type: ${parts.1}") }
-            out.push_str("\r\n\r\n")
-            out.push_bytes(data.view_of())
-        } else {
-            out.push_str("\r\n\r\n")
-            out.push_str(field_text(i)?)
-        }
-        out.push_str("\r\n")
-    }
-    out.push_str("--$boundary--\r\n")
-    out
-}
-
-/// The text of a non-file data item.
-fn field_text(i: morhttp.items.Item) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let text = if i.sep.ends_with("@") { read_text(i.value, i.orig)? } else { i.value.clone() }
-    if is_json_item(i) { form_text(text, i.orig)? } else { text }
-}
-
-fn build_form(o: morhttp.options.Options) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let out = ""
-    for i in o.items {
-        if !i.is_data() { continue }
+    for p in form {
         if out.len() > 0 { out.push("&") }
-        morhttp.url.push_form(mut out, i.key)
+        httpie.url.push_form(mut out, p.0)
         out.push("=")
-        morhttp.url.push_form(mut out, field_text(i)?)
+        httpie.url.push_form(mut out, p.1)
     }
     std.bytes.Bytes.from_vec(std.bytes.of_str(out))
 }
 
-fn build_json(o: morhttp.options.Options) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } fails { Refused } {
-    let tree = morhttp.nested.Tree {}
-    for i in o.items {
-        if !i.is_data() { continue }
-        let text = if i.sep.ends_with("@") { read_text(i.value, i.orig)? } else { i.value.clone() }
-        let value = if is_json_item(i) { text.clone() } else { morhttp.json.quote(text) }
-        try { tree.set(i.key, value)? } catch {
-            morhttp.nested.BadPath { kind, why, source, from, end } => fail Refused { why: morhttp.nested.BadPath { kind, why, source, from, end }.describe(), usage: false }
-            morhttp.json.Bad { why, at } => fail Refused { why: "'${i.orig}': ${morhttp.json.Bad { why, at }.describe(text)}", usage: true }
-        }
-    }
-    tree.text()
-}
-
-/// `input` is the body from standard input or `--raw`, if there is one.
-pub fn build(o: morhttp.options.Options, move input: Option<std.bytes.Bytes>) -> Request
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Refused } {
-    let data_items: u64 = 0
-    let files: u64 = 0
-    let params = ""
-    for i in o.items {
-        if i.is_data() { data_items += 1 }
-        if i.sep == "@" { files += 1 }
-        if i.sep.starts_with("==") {
-            if params.len() > 0 { params.push("&") }
-            morhttp.url.push_form(mut params, i.key)
-            params.push("=")
-            morhttp.url.push_form(mut params, if i.sep == "==@" { trim_newlines(read_text(i.value, i.orig)?) } else { i.value.clone() })
-        }
-    }
-    let from_input = input is .Some(_)
-    if from_input && data_items > 0 {
-        fail Refused { why: "Request body (from stdin, --raw or a file) and request data (key=value) cannot be mixed. Pass --ignore-stdin to let key/value take priority.", usage: true }
-    }
-    let method = if o.method.len() > 0 { o.method.clone() } else if from_input || data_items > 0 { "POST" } else { "GET" }
-    let url = try { morhttp.url.parse(morhttp.url.expand(o.url, o.scheme), params, o.path_as_is)? } catch {
-        b => fail Refused { why: "InvalidURL: ${b.why}", usage: false }
-    }
-
-    // Headers from the options, then the ones the user typed.
-    let has_data = from_input || data_items > 0
-    let fields: Vec<Field> = [Field { name: "User-Agent", value: "httpie-blood/${morhttp.options.VERSION}" }]
-    let as_json = o.json || (has_data && !o.form)
-    if as_json {
-        set(mut fields, "Accept", "application/json, */*;q=0.5")
-        set(mut fields, "Content-Type", JSON_TYPE)
-    } else if o.form && files == 0 && !o.multipart { set(mut fields, "Content-Type", FORM_TYPE) }
-
-    let body = std.bytes.Bytes.new()
-    let multipart = o.multipart || (o.form && files > 0)
-    let body_type = ""
-    if input is .Some(data) { body.push_bytes(data.view_of()) }
-    else if multipart || o.form {}
-    else if files > 0 {
-        if data_items > 1 { fail Refused { why: "Request body (from a file) and request data (key=value) cannot be mixed.", usage: true } }
-        for i in o.items {
-            if i.sep != "@" { continue }
-            if i.key.len() > 0 { fail Refused { why: "Invalid file fields (perhaps you meant --form?): ${i.key}", usage: true } }
-            let parts = file_parts(i.value)
-            body = read_file(parts.0, i.orig)?
-            body_type = parts.1
-        }
-        if body_type.len() > 0 { set(mut fields, "Content-Type", body_type) }
-    } else { body = build_json(o)? }
-
-    let removed: Vec<str> = []
-    let typed: Vec<str> = []
-    for i in o.items {
-        if i.sep != ":" && i.sep != ":@" && i.sep != ";" { continue }
-        if i.sep == ";" && i.value.len() > 0 { fail Refused { why: "Invalid item '${i.orig}' (to specify an empty header use `Header;`)", usage: true } }
-        let value = std.text.trim(if i.sep == ":@" { trim_newlines(read_text(i.value, i.orig)?) } else { i.value.clone() })
-        if !http.is_valid_header(i.key, value) { fail Refused { why: "InvalidHeader: '${i.key}' cannot be sent as a header", usage: false } }
-        if same_name(i.key, "Transfer-Encoding") { fail Refused { why: "Transfer-Encoding cannot be set: the body is always sent with its length", usage: false } }
-        let lower = std.text.lower(i.key)
-        if i.sep == ":" && value.len() == 0 {
-            fields = without(fields, i.key)
-            removed.push(lower)
-        } else if typed.contains(lower) { add(mut fields, i.key, value) }
-        else {
-            set(mut fields, i.key, value)
-            typed.push(lower)
-        }
-    }
-    if multipart && !from_input {
-        let given = if typed.contains("content-type") { find(fields, "Content-Type") ?? "" } else { "" }
-        let boundary = boundary_for(o, given)?
-        let content_type = if given.len() == 0 { "multipart/form-data" } else { given }
-        if !content_type.contains("boundary=") { content_type.push("; boundary=$boundary") }
-        if !http.is_valid_header("Content-Type", content_type) { fail Refused { why: "The --boundary cannot be sent in a header", usage: false } }
-        set(mut fields, "Content-Type", content_type)
-        body = build_multipart(o, boundary)?
-    } else if o.form && !from_input { body = build_form(o)? }
-
-    let auth = credentials(o, url, !o.ignore_stdin && !from_input)?
-    Request { method, url, fields: arrange(fields, removed, method, body.len(), auth), body }
-}
-
-/// Adds the headers every request has, in the order the original sends them.
-fn arrange(fields: Vec<Field>, removed: Vec<str>, method: str, length: u64, auth: Option<str>) -> Vec<Field> {
-    let out: Vec<Field> = []
-    let usual: Vec<(str, str)> = [("Accept-Encoding", "gzip, deflate, zstd"), ("Accept", "*/*"), ("Connection", "keep-alive")]
-    for u in usual {
-        if !has(fields, u.0) && !removed.contains(std.text.lower(u.0)) { out.push(Field { name: u.0.clone(), value: u.1.clone() }) }
-    }
-    let rest = fields.clone()
-    if length > 0 || (method != "GET" && method != "HEAD" && method != "OPTIONS") {
-        out.push(Field { name: "Content-Length", value: "$length" })
-    }
-    rest = without(rest, "Content-Length")
-    if auth is .Some(a) {
-        out.push(Field { name: "Authorization", value: a.clone() })
-        rest = without(rest, "Authorization")
-    }
-    for f in rest { out.push(f.clone()) }
+/// The headers before anything is known about the body's length, defaults first.
+pub fn wanted(j: httpie.job.Job, extra: Vec<httpie.fields.Field>) -> Vec<httpie.fields.Field> {
+    let out: Vec<httpie.fields.Field> = [httpie.fields.of("User-Agent", "HTTPie/${httpie.say.VERSION}")]
+    let auto = j.has_data() && !j.is_form()
+    if j.is_json() || auto {
+        out.push(httpie.fields.of("Accept", "application/json, */*;q=0.5"))
+        out.push(httpie.fields.of("Content-Type", JSON_TYPE))
+    } else if j.is_form() && !j.has_files { out.push(httpie.fields.of("Content-Type", FORM_TYPE)) }
+    httpie.fields.update(mut out, extra)
+    httpie.fields.update(mut out, j.headers)
+    if j.args.offline && j.args.chunked && !httpie.fields.has(out, "Transfer-Encoding") { out.push(httpie.fields.of("Transfer-Encoding", "chunked")) }
+    for i in 0..out.len() { out[i].value = std.text.trim(out[i].value) }
     out
+}
+
+fn warn_late(limit: f64) needs { std.sys.Stdio, std.sys.Poll } {
+    if limit <= 0.0 { return }
+    if wait_input(limit) { return }
+    httpie.say.err("> warning: no stdin data read in ${httpie.args.float(limit)}s (perhaps you want to --ignore-stdin)\n> See: https://httpie.io/docs/cli/best-practices\n")
+}
+
+/// Waits until standard input has something, and says whether it does.
+fn wait_input(limit: f64) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() ?? return true
+    let fd = std.os.from_raw(0)
+    let ready = true
+    if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_) {
+        let events: Vec<std.sys.PollEvent> = []
+        let n = try std.sys.Poll.wait(mut p, mut events, .Some((limit * 1000000000.0).to_u64()))
+        ready = !(n is .Ok(_)) || events.len() > 0
+    }
+    let _ = std.os.into_raw(move fd)
+    let _ = try std.sys.Poll.close(mut p)
+    ready
+}
+
+fn stdin_limit() -> f64 needs { std.sys.Env } {
+    let limit: f64 = 10.0
+    if std.sys.Env.var("HTTPIE_STDIN_READ_WARN_THRESHOLD") is .Some(t) { limit = std.num.parse_f64(t) ?? 10.0 }
+    limit
+}
+
+/// `quiet` keeps the warning about silent input off the screen.
+fn find_body(j: httpie.job.Job, mut fields: Vec<httpie.fields.Field>) -> httpie.body.Body
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    if j.is_multipart() || j.has_files {
+        let boundary = j.args.boundary.clone() ?? ""
+        if boundary.len() == 0 { boundary = httpie.body.new_boundary() }
+        let typed = std.text.trim(httpie.fields.get(j.headers, "Content-Type") ?? "")
+        if typed.len() == 0 { typed = "multipart/form-data; boundary=$boundary" } else if !typed.contains("boundary=") { typed.push("; boundary=$boundary") }
+        httpie.fields.set(mut fields, "Content-Type", typed)
+        let b = httpie.body.of_form(j.parts, boundary)?
+        if j.args.offline { return httpie.body.of_bytes(b.read_all()?) }
+        b.chunked = j.args.chunked
+        return b
+    }
+    let b = match j.source {
+        .Text { text } => httpie.body.of_bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(text))),
+        .File { path } => httpie.body.of_file(std.os.into_raw(std.sys.Fs.open(path, .Read)?)),
+        .Stdin => httpie.body.of_file(0),
+        .Nothing => if j.is_form() { httpie.body.of_bytes(form_body(j.form)) } else if j.json is .Some(t) { httpie.body.of_bytes(t.clone()) } else { httpie.body.Body {} },
+    }
+    if b.kind is .Stream {
+        if j.args.offline { return httpie.body.of_bytes(b.read_all()?) }
+        if b.size == 0 {
+            if j.source is .Stdin && j.term.quiet == 0 { warn_late(stdin_limit()) }
+            if !j.args.chunked && !httpie.fields.has(fields, "Content-Length") { return httpie.body.of_bytes(b.read_all()?) }
+        }
+    }
+    if !j.args.offline && j.args.chunked && (b.kind is .Bytes || b.kind is .Stream || j.has_data()) { b.chunked = true }
+    b
+}
+
+/// Builds the request. `fields` come from `wanted`, `cookies` is the jar's header, `auth` the credentials for this host.
+pub fn build(j: httpie.job.Job, move fields: Vec<httpie.fields.Field>, jar: httpie.cookies.Jar, auth: Option<str>, now: f64) -> Request
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, Refused } {
+    let body = find_body(j, mut fields)?
+    let params = ""
+    for p in j.params {
+        if params.len() > 0 { params.push("&") }
+        httpie.url.push_form(mut params, p.0)
+        params.push("=")
+        httpie.url.push_form(mut params, p.1)
+    }
+    let url = try { httpie.url.parse(j.url, params, j.args.path_as_is)? } catch { b => fail Refused { why: b.why } }
+    let method = std.text.upper(j.method)
+
+    let out: Vec<httpie.fields.Field> = [
+        httpie.fields.of("User-Agent", "python-requests")
+        httpie.fields.of("Accept-Encoding", "gzip, deflate, zstd")
+        httpie.fields.of("Accept", "*/*")
+        httpie.fields.of("Connection", "keep-alive")
+    ]
+    for f in fields {
+        if header_error(f) is .Some(why) { fail Refused { why } }
+        if f.unset && !can_skip(f.name) { httpie.fields.drop_all(mut out, f.name) } else { httpie.fields.put(mut out, f) }
+    }
+    if !httpie.fields.has(out, "Cookie") && jar.header(url, now) is .Some(c) { out.push(httpie.fields.of("Cookie", c)) }
+    if body.kind is .Empty && !body.chunked {
+        if method != "GET" && method != "HEAD" && !httpie.fields.has(out, "Content-Length") { out.push(httpie.fields.of("Content-Length", "0")) }
+    } else if body.size > 0 && !body.chunked { httpie.fields.set(mut out, "Content-Length", "${body.size}") }
+    else { httpie.fields.set(mut out, "Transfer-Encoding", "chunked") }
+    if auth is .Some(a) { httpie.fields.set(mut out, "Authorization", a) }
+
+    if method == "OPTIONS" && httpie.fields.get(out, "Content-Length") == .Some("0") && httpie.fields.get(fields, "Content-Length") != .Some("0") {
+        httpie.fields.drop_all(mut out, "Content-Length")
+    }
+    // Headers that came through unchanged move to the end, with all of their values.
+    for f in out.clone() {
+        let same: Vec<httpie.fields.Field> = []
+        let kept = false
+        for w in fields {
+            if !httpie.fields.same(w.name, f.name) { continue }
+            same.push(w.clone())
+            if w.unset == f.unset && (w.unset || w.value == f.value) { kept = true }
+        }
+        if !kept { continue }
+        httpie.fields.drop_all(mut out, f.name)
+        for s in same { out.push(s.clone()) }
+    }
+    let r = Request { method, url, fields: out, body: move body }
+    if j.args.compress > 0 && !(r.body.kind is .Empty) { r.compress(j.args.compress > 1)? }
+    r
+}
+
+fn Request.compress(mut r: Request, always: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plain = r.body.read_all()?
+    let small = std.compress.deflate.deflate_zlib(plain.view_of())
+    // A body that would not get smaller is sent as it was read.
+    if small.len() >= plain.len() && !always { r.body = httpie.body.of_bytes(plain); return }
+    httpie.fields.set(mut r.fields, "Content-Encoding", "deflate")
+    httpie.fields.set(mut r.fields, "Content-Length", "${small.len()}")
+    r.body = httpie.body.of_bytes(std.bytes.Bytes.from_vec(small))
 }
 
 /// The headers as printed: `Host` comes last unless the user placed it.
-pub fn Request.shown(r: Request) -> Vec<Field> {
-    let out = r.fields.clone()
-    if !has(out, "Host") { out.push(Field { name: "Host", value: r.url.authority() }) }
-    out
+pub fn Request.head(r: Request) -> str {
+    let out = "${r.method} ${r.url.target} HTTP/1.1"
+    for f in r.fields { if !f.unset { out.push("\r\n${f.name}: ${f.value}") } }
+    if !httpie.fields.has(r.fields, "Host") { out.push("\r\nHost: ${r.url.authority()}") }
+    std.text.trim(out)
 }
 
-/// The bytes to send.
-pub fn Request.wire(r: Request) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(r.body.len() + 1024)
-    out.push_str("${r.method} ${r.url.target} HTTP/1.1\r\n")
-    if !has(r.fields, "Host") { out.push_str("Host: ${r.url.authority()}\r\n") }
-    for f in r.fields { out.push_str("${f.name}: ${f.value}\r\n") }
+pub fn Request.is_chunked(r: Request) -> bool {
+    httpie.fields.has(r.fields, "Transfer-Encoding") && !httpie.fields.has(r.fields, "Content-Length")
+}
+
+/// The head to send. `through` is set for a plain HTTP proxy, which needs the full URL; `extra` are headers for it.
+pub fn Request.wire(r: Request, through: bool, extra: Vec<httpie.fields.Field>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("${r.method} ${if through { r.url.origin() } else { "" }}${r.url.target} HTTP/1.1\r\n")
+    if !httpie.fields.has(r.fields, "Host") { out.push_str("Host: ${r.url.authority()}\r\n") }
+    if !httpie.fields.has(r.fields, "Accept-Encoding") { out.push_str("Accept-Encoding: identity\r\n") }
+    let m = r.method
+    if !httpie.fields.has(r.fields, "Transfer-Encoding") && !httpie.fields.has(r.fields, "Content-Length") && r.body.kind is .Empty
+        && m != "GET" && m != "HEAD" && m != "DELETE" && m != "TRACE" && m != "OPTIONS" && m != "CONNECT" { out.push_str("Content-Length: 0\r\n") }
+    for f in r.fields { if !f.unset { out.push_str("${f.name}: ${f.value}\r\n") } }
+    for f in extra { out.push_str("${f.name}: ${f.value}\r\n") }
     out.push_str("\r\n")
-    out.push_bytes(r.body.view_of())
     out
 }
 
 /// Whether credentials for `from` may also be sent to `to`.
-fn trusts(from: morhttp.url.Url, to: morhttp.url.Url) -> bool {
+pub fn trusts(from: httpie.url.Url, to: httpie.url.Url) -> bool {
     if from.host != to.host { return false }
     if from.https == to.https && from.port == to.port { return true }
     !from.https && from.port == 80 && to.https && to.port == 443
 }
 
-/// The request that follows a redirect with this status and `Location`.
-pub fn redirect(r: Request, status: u64, location: str) -> Request fails { morhttp.url.BadUrl } {
-    let url = morhttp.url.parse(morhttp.url.resolve(r.url, location), "", false)?
-    let method = r.method.clone()
-    if method != "HEAD" && (status == 303 || status == 302) { method = "GET" }
-    if method == "POST" && status == 301 { method = "GET" }
-    let fields = without(r.fields, "Cookie")
-    let body = std.bytes.Bytes.new()
-    if status == 307 || status == 308 { body.push_bytes(r.body.view_of()) }
-    else {
-        fields = without(without(fields, "Content-Length"), "Content-Type")
-        if method != "GET" && method != "HEAD" && method != "OPTIONS" {
-            let sized: Vec<Field> = [Field { name: "Content-Length", value: "0" }]
-            for f in fields { sized.push(f.clone()) }
-            fields = sized
-        }
-    }
-    if !trusts(r.url, url) { fields = without(without(fields, "Authorization"), "Host") }
-    Request { method, url, fields, body }
+/// Changes the request to the one that follows a redirect.
+pub fn Request.follow(mut r: Request, status: u64, location: str, jar: httpie.cookies.Jar, use_netrc: bool, now: f64)
+    needs { std.sys.Fs, std.sys.Env } fails { Refused } {
+    let full = httpie.url.resolve(r.url, location)
+    let to = try { httpie.url.parse(full, "", true)? } catch { b => fail Refused { why: b.why } }
+    if r.method != "HEAD" && (status == 303 || status == 302) { r.method = "GET" }
+    if r.method == "POST" && status == 301 { r.method = "GET" }
+    if status != 307 && status != 308 {
+        for name in ["Content-Length", "Content-Type", "Transfer-Encoding"] { httpie.fields.drop_first(mut r.fields, name) }
+        r.body = httpie.body.Body {}
+    } else { r.body.rewind() }
+    httpie.fields.drop_first(mut r.fields, "Cookie")
+    if !httpie.fields.has(r.fields, "Cookie") && jar.header(to, now) is .Some(c) { r.fields.push(httpie.fields.of("Cookie", c)) }
+    if !trusts(r.url, to) { httpie.fields.drop_all(mut r.fields, "Authorization") }
+    httpie.fields.drop_all(mut r.fields, "Proxy-Authorization")
+    if use_netrc && httpie.auth.from_netrc(to.host) is .Some(n) { httpie.fields.set(mut r.fields, "Authorization", httpie.auth.basic(n.0, n.1)) }
+    r.url = to
 }

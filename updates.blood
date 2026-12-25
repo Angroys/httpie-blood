@@ -1,0 +1,67 @@
+/// News about HTTPie releases. Nothing is fetched unless `httpie cli check-updates` asks for it.
+namespace httpie.updates
+
+const INDEX: str = "https://packages.httpie.io/latest.json"
+/// How the original names a copy that no package manager installed.
+const CHANNEL: str = "unknown"
+const WEEK: i64 = 604800
+
+/// Seconds of a local time such as `2024-05-01T10:00:00.123`, as if it were in UTC.
+fn moment(s: str) -> Option<i64> {
+    if s.len() < 19 { return .None }
+    let day = httpie.cookies.date("${s[8..10].clone()} ${month(s[5..7].clone())} ${s[..4].clone()} ${s[11..19].clone()}")
+    day
+}
+
+fn month(n: str) -> str {
+    let i: u64 = std.num.parse_u64(n) ?? 1
+    let all = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    if i < 1 || i > 12 { return "Jan" }
+    all[(i - 1) * 3..i * 3].clone()
+}
+
+fn local_now() -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+fn iso() -> str needs { std.sys.Clock } { std.time.format_civil(local_now(), "%Y-%m-%dT%H:%M:%S") }
+
+fn read(path: str) -> httpie.data.Value needs { std.sys.Fs } {
+    let empty: httpie.data.Value = .Map { entries: [] }
+    let raw = std.sys.Fs.read(path) ?? return empty
+    httpie.data.parse(raw) ?? empty
+}
+
+/// The message about a newer release, if the stored index has one.
+fn status(v: httpie.data.Value) -> Option<str> {
+    let all = v.get("last_released_versions") ?? return .None
+    let last = (all.get(CHANNEL) ?? return .None).as_text() ?? return .None
+    if !httpie.session.is_newer(last, httpie.say.VERSION) { return .None }
+    .Some("A new HTTPie release ($last) is available.\nTo see how you can update, please visit https://httpie.io/docs/cli/$CHANNEL\n")
+}
+
+/// Shows the message at most once a week, from what is stored.
+pub fn remind(c: httpie.config.Config, t: httpie.say.Term, style: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if c.no_update_warnings { return }
+    let v = read(c.version_file)
+    let text = status(v) ?? return
+    if v.get("last_warned_date") is .Some(d) && d.as_text() is .Some(s) && moment(s) is .Some(then) {
+        if (moment(iso()) ?? 0) < then + WEEK { return }
+    }
+    httpie.say.log(t, style, "info", text)
+    v.set("last_warned_date", httpie.data.text(iso()))
+    let _ = try std.sys.Fs.write(c.version_file, std.bytes.of_str(v.write()))
+}
+
+/// `httpie cli check-updates`. Unlike the original, the server's certificate is checked.
+pub fn check(c: httpie.config.Config) -> str needs { std.sys.Host } fails { httpie.client.Halt } {
+    let url = httpie.url.parse(INDEX, "", false) ?? fail httpie.client.Halt { code: 1, why: "InvalidURL: $INDEX" }
+    let body = httpie.client.fetch(url)?
+    let v = read(c.version_file)
+    if v.get("last_warned_date") is .None { v.set("last_warned_date", httpie.data.null()) }
+    v.set("last_fetched_date", httpie.data.text(iso()))
+    v.set("last_released_versions", httpie.data.parse(body.view_of()) ?? fail httpie.client.Halt { code: 1, why: "JSONDecodeError: the release index is not valid JSON" })
+    try { std.sys.Fs.write(c.version_file, std.bytes.of_str(v.write()))? } catch { e => fail httpie.client.Halt { code: 1, why: "FileNotFoundError: [Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}: ${httpie.args.repr(c.version_file)}" } }
+    status(v) ?? "You are already up-to-date.\n"
+}

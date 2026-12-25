@@ -1,0 +1,478 @@
+/// Colours headers, metadata and bodies the way HTTPie does with Pygments.
+namespace httpie.color
+
+const JSON: u8 = 'j'
+const TEXT: u8 = 't'
+const TABLE: u8 = 'p'
+
+/// What colours a body: the JSON or plain text rules, or the table with this index.
+@derive(Copy)
+pub struct Lexer { kind: u8, index: u64 = 0 }
+
+pub struct Look {
+    /// Whether anything is coloured.
+    pub on: bool
+    /// Whether the terminal's 16 colours are used, and with them the original rules for headers.
+    simple: bool
+    /// Whether methods, status codes and times have colours of their own.
+    precise: bool
+    style: str
+}
+
+pub fn Look.of(style: str, colors: i64) -> Look {
+    let simple = style == "auto" || colors != 256
+    Look { on: colors != 0, simple, precise: !simple && (style == "pie" || style == "pie-dark" || style == "pie-light"), style: style.clone() }
+}
+
+fn Look.painter(l: Look, name: str) -> httpie.paint.Painter {
+    if l.simple { return httpie.paint.Painter.auto() }
+    httpie.paint.Painter.named(name) ?? httpie.paint.Painter.auto()
+}
+
+pub fn Look.head(l: Look) -> httpie.paint.Painter { l.painter(if l.precise { "${l.style}#head" } else { l.style.clone() }) }
+
+pub fn Look.body(l: Look) -> httpie.paint.Painter { l.painter(l.style) }
+
+/// Pygments' first step: line ends become `\n`, blank lines at both ends go, and one `\n` ends the text.
+pub fn tidy(text: [u8]) -> std.bytes.Bytes {
+    let from: u64 = if std.bytes.starts_with(text, "\u{feff}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    while from < text.len() && (text[from] == '\n' || text[from] == '\r') { from += 1 }
+    let end = text.len()
+    while end > from && (text[end - 1] == '\n' || text[end - 1] == '\r') { end -= 1 }
+    while from < end {
+        let cr = std.bytes.find_byte(text, from, end, '\r')
+        out.push_bytes(text[from..cr])
+        if cr >= end { break }
+        out.push_byte('\n')
+        from = cr + 1
+        if from < end && text[from] == '\n' { from += 1 }
+    }
+    out.push_byte('\n')
+    out
+}
+
+/// The bytes of the character at `at`.
+fn char_len(t: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    while at + n < t.len() && (t[at + n] & 0xc0) == 0x80 { n += 1 }
+    n
+}
+
+fn is_letter(b: u8) -> bool { b | 32 >= 'a' && b | 32 <= 'z' }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The end of the run of blanks at `at`.
+fn blanks(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && t[i] == ' ' { i += 1 }
+    i
+}
+
+/// `HTTP/` and a version at `at`: the end of the version, or nothing. `strict` allows only versions that exist.
+fn version_end(t: [u8], at: u64, strict: bool) -> Option<u64> {
+    if !std.bytes.starts_with(t[at..], "HTTP/") { return .None }
+    let i = at + 5
+    if strict {
+        if std.bytes.starts_with(t[i..], "1.0") || std.bytes.starts_with(t[i..], "1.1") || std.bytes.starts_with(t[i..], "2.0") { return .Some(i + 3) }
+        if i < t.len() && (t[i] == '2' || t[i] == '3') { return .Some(i + 1) }
+        return .None
+    }
+    let from = i
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    if i == from || i + 1 >= t.len() || t[i] != '.' || !is_digit(t[i + 1]) { return .None }
+    i += 1
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    .Some(i)
+}
+
+fn http_words(mut p: httpie.paint.Painter, t: [u8], at: u64, end: u64) {
+    p.token(httpie.styles.T_KEYWORD_RESERVED, t[at..at + 4])
+    p.token(httpie.styles.T_OPERATOR, "/")
+    p.token(httpie.styles.T_LITERAL_NUMBER, t[at + 5..end])
+}
+
+/// Pygments' own rules for the first line. Returns where the headers start, or nothing if no rule fits.
+fn first_line(mut p: httpie.paint.Painter, t: [u8], at: u64, end: u64) -> bool {
+    if version_end(t, at, true) is .Some(v) {
+        let code = blanks(t, v)
+        if code > v && code + 3 <= end && is_digit(t[code]) && is_digit(t[code + 1]) && is_digit(t[code + 2]) {
+            let gap = blanks(t, code + 3)
+            if gap > code + 3 || code + 3 == end {
+                http_words(mut p, t, at, v)
+                p.token(httpie.styles.T_TEXT, t[v..code])
+                p.token(httpie.styles.T_LITERAL_NUMBER, t[code..code + 3])
+                p.token(httpie.styles.T_TEXT, t[code + 3..gap])
+                p.token(httpie.styles.T_NAME_EXCEPTION, t[gap..end])
+                return true
+            }
+        }
+    }
+    let method = at
+    while method < end && (is_letter(t[method]) || (method > at && (t[method] == '-' || t[method] == '_'))) { method += 1 }
+    let target = blanks(t, method)
+    let target_end = target
+    while target_end < end && t[target_end] != ' ' { target_end += 1 }
+    let http = blanks(t, target_end)
+    if method < at + 2 || target == method || target_end == target || http == target_end || http >= end { return false }
+    let v = version_end(t, http, true) ?? return false
+    if v != end { return false }
+    p.token(httpie.styles.T_NAME_FUNCTION, t[at..method])
+    p.token(httpie.styles.T_TEXT, t[method..target])
+    p.token(httpie.styles.T_NAME_NAMESPACE, t[target..target_end])
+    p.token(httpie.styles.T_TEXT, t[target_end..http])
+    http_words(mut p, t, http, v)
+    true
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == 11 || b == 12 }
+
+fn head_simple(mut p: httpie.paint.Painter, t: [u8]) {
+    let at: u64 = 0
+    let headers = false
+    while at < t.len() {
+        let end = std.bytes.find_byte(t, at, t.len(), '\n')
+        if !headers {
+            if t[at] == '\n' { p.token(httpie.styles.T_TEXT_WHITESPACE, "\n"); at += 1; continue }
+            if first_line(mut p, t, at, end) { p.token(httpie.styles.T_TEXT, "\n"); at = end + 1; headers = true; continue }
+            let word = at
+            while word < end && (is_letter(t[word]) || t[word] == '-' || t[word] == '_') { word += 1 }
+            if word == at { word = at + char_len(t, at) }
+            p.token(httpie.styles.T_ERROR, t[at..word])
+            at = word
+            continue
+        }
+        if at == end { p.token(httpie.styles.T_TEXT, "\n"); p.token(httpie.styles.T_TEXT, t[at + 1..]); return }
+        let name = at
+        while name < end && t[name] != ':' && !is_blank(t[name]) { name += 1 }
+        let colon = blanks(t, name)
+        if name > at && colon < end && t[colon] == ':' {
+            let value = blanks(t, colon + 1)
+            p.token(httpie.styles.T_NAME_ATTRIBUTE, t[at..name])
+            p.token(httpie.styles.T_TEXT, t[name..colon])
+            p.token(httpie.styles.T_OPERATOR, ":")
+            p.token(httpie.styles.T_TEXT, t[colon + 1..value])
+            p.token(httpie.styles.T_LITERAL, t[value..end])
+            p.token(httpie.styles.T_TEXT, "\n")
+            at = end + 1
+            continue
+        }
+        let gap = at
+        while gap < end && (t[gap] == ' ' || t[gap] == '\t') { gap += 1 }
+        if gap > at && gap < end {
+            p.token(httpie.styles.T_TEXT, t[at..gap])
+            p.token(httpie.styles.T_LITERAL, t[gap..end])
+            p.token(httpie.styles.T_TEXT, "\n")
+            at = end + 1
+            continue
+        }
+        let stop = if name > at { name } else { at + char_len(t, at) }
+        p.token(httpie.styles.T_ERROR, t[at..stop])
+        at = stop
+    }
+}
+
+fn status_kind(b: u8) -> u16 {
+    if b == '1' { httpie.styles.T_LITERAL_NUMBER_HTTP_INFO }
+    else if b == '2' { httpie.styles.T_LITERAL_NUMBER_HTTP_OK }
+    else if b == '3' { httpie.styles.T_LITERAL_NUMBER_HTTP_REDIRECT }
+    else if b == '4' { httpie.styles.T_LITERAL_NUMBER_HTTP_CLIENT_ERR }
+    else if b == '5' { httpie.styles.T_LITERAL_NUMBER_HTTP_SERVER_ERR }
+    else { httpie.styles.T_LITERAL_NUMBER }
+}
+
+fn method_kind(m: str) -> u16 {
+    match m {
+        "GET" => httpie.styles.T_NAME_FUNCTION_HTTP_GET,
+        "HEAD" => httpie.styles.T_NAME_FUNCTION_HTTP_HEAD,
+        "POST" => httpie.styles.T_NAME_FUNCTION_HTTP_POST,
+        "PUT" => httpie.styles.T_NAME_FUNCTION_HTTP_PUT,
+        "PATCH" => httpie.styles.T_NAME_FUNCTION_HTTP_PATCH,
+        "DELETE" => httpie.styles.T_NAME_FUNCTION_HTTP_DELETE,
+        _ => httpie.styles.T_NAME_FUNCTION,
+    }
+}
+
+/// `name: value` with the given colours; false if the line is not that. `value_kind` colours the value.
+fn pair(mut p: httpie.paint.Painter, t: [u8], at: u64, end: u64, name_kind: u16, value_kind: u16) -> bool {
+    let colon = std.bytes.find_byte(t, at, end, ':')
+    if colon >= end { return false }
+    let value = std.num.min(blanks(t, colon + 1), end)
+    // The value takes at least one character, a blank if there is nothing else.
+    if value == end { if value > colon + 1 { value -= 1 } else { return false } }
+    let name = colon
+    while name > at && t[name - 1] == ' ' { name -= 1 }
+    p.token(name_kind, t[at..name])
+    p.token(httpie.styles.T_TEXT, t[name..colon])
+    p.token(httpie.styles.T_OPERATOR, ":")
+    p.token(httpie.styles.T_TEXT, t[colon + 1..value])
+    p.token(value_kind, t[value..end])
+    true
+}
+
+/// HTTPie's own rules, used with every style but `auto`.
+fn head_styled(mut p: httpie.paint.Painter, t: [u8], precise: bool) {
+    let at: u64 = 0
+    while at < t.len() {
+        if t[at] == '\n' { p.token(httpie.styles.T_TEXT_WHITESPACE, "\n"); at += 1; continue }
+        let end = std.bytes.find_byte(t, at, t.len(), '\n')
+        let method = at
+        while method < end && t[method] >= 'A' && t[method] <= 'Z' { method += 1 }
+        let target = blanks(t, method)
+        let target_end = target
+        while target_end < end && t[target_end] != ' ' { target_end += 1 }
+        let http = blanks(t, target_end)
+        if method > at && target > method && target_end > target && http > target_end && http < end && version_end(t, http, false) is .Some(v) {
+            p.token(if precise { method_kind(std.text.from_utf8_lossy(t[at..method])) } else { httpie.styles.T_NAME_FUNCTION }, t[at..method])
+            p.token(httpie.styles.T_TEXT, t[method..target])
+            p.token(httpie.styles.T_NAME_NAMESPACE, t[target..target_end])
+            p.token(httpie.styles.T_TEXT, t[target_end..http])
+            http_words(mut p, t, http, v)
+            at = v
+            continue
+        }
+        if version_end(t, at, false) is .Some(v) {
+            let code = blanks(t, v)
+            if code > v && code < end {
+                http_words(mut p, t, at, v)
+                p.token(httpie.styles.T_TEXT, t[v..code])
+                if code + 3 <= end && is_digit(t[code]) && is_digit(t[code + 1]) && is_digit(t[code + 2]) {
+                    let kind = if precise { status_kind(t[code]) } else { httpie.styles.T_LITERAL_NUMBER }
+                    let gap = std.num.min(blanks(t, code + 3), end)
+                    p.token(kind, t[code..code + 3])
+                    p.token(httpie.styles.T_TEXT, t[code + 3..gap])
+                    p.token(kind, t[gap..end])
+                }
+                at = end
+                continue
+            }
+        }
+        if pair(mut p, t, at, end, httpie.styles.T_NAME_ATTRIBUTE, httpie.styles.T_LITERAL_STRING) { at = end; continue }
+        let n = char_len(t, at)
+        p.token(httpie.styles.T_ERROR, t[at..at + n])
+        at += n
+    }
+}
+
+/// Python's `strip`.
+pub fn stripped(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let end = b.len()
+    while from < end && (is_blank(b[from]) || b[from] == '\r' || (b[from] >= 0x1c && b[from] <= 0x1f)) { from += 1 }
+    while end > from && (is_blank(b[end - 1]) || b[end - 1] == '\r' || (b[end - 1] >= 0x1c && b[end - 1] <= 0x1f)) { end -= 1 }
+    b[from..end]
+}
+
+pub fn Look.headers(l: Look, text: [u8]) -> std.bytes.Bytes {
+    let p = l.head()
+    let t = tidy(text)
+    if l.simple { head_simple(mut p, t.view_of()) } else { head_styled(mut p, t.view_of(), l.precise) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(stripped(p.out.view_of()))
+    out
+}
+
+/// `text` is `Elapsed time: 0.123s`.
+pub fn Look.meta(l: Look, text: str, seconds: f64) -> std.bytes.Bytes {
+    let p = l.head()
+    let t = text.clone()
+    let from = (t.find(":") ?? 0) + 2
+    let number = t[from..t.len() - 1].clone()
+    if httpie.url.first(number, "e") is .Some(_) || httpie.url.first(number, ".") is .None {
+        let _ = pair(mut p, t, 0, t.len(), httpie.styles.T_NAME_DECORATOR, httpie.styles.T_TEXT)
+    } else {
+        p.token(httpie.styles.T_NAME_DECORATOR, "Elapsed time")
+        p.token(httpie.styles.T_OPERATOR, ":")
+        p.token(httpie.styles.T_TEXT, " ")
+        let kind = if !l.precise { httpie.styles.T_LITERAL_NUMBER }
+            else if seconds <= 0.45 { httpie.styles.T_LITERAL_NUMBER_SPEED_FAST }
+            else if seconds <= 1.0 { httpie.styles.T_LITERAL_NUMBER_SPEED_AVG }
+            else if seconds <= 2.5 { httpie.styles.T_LITERAL_NUMBER_SPEED_SLOW }
+            else { httpie.styles.T_LITERAL_NUMBER_SPEED_VERY_SLOW }
+        p.token(kind, number)
+        p.token(httpie.styles.T_NAME_BUILTIN, "s")
+    }
+    p.token(httpie.styles.T_TEXT_WHITESPACE, "\n")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(stripped(p.out.view_of()))
+    out
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+fn is_word_byte(b: u8) -> bool { b == 't' || b == 'r' || b == 'u' || b == 'e' || b == 'f' || b == 'a' || b == 'l' || b == 's' || b == 'n' }
+
+fn is_mark(b: u8) -> bool { b == '{' || b == '}' || b == '[' || b == ']' || b == ',' }
+
+@derive(Copy)
+struct Waiting { kind: u16, from: u64, end: u64 }
+
+fn release(mut p: httpie.paint.Painter, t: [u8], mut queue: Vec<Waiting>, keys: bool) {
+    for w in queue { p.token(if keys && w.kind == httpie.styles.T_LITERAL_STRING_DOUBLE { httpie.styles.T_NAME_TAG } else { w.kind }, t[w.from..w.end]) }
+    queue.clear()
+}
+
+/// The end of the string that starts at `at`, or nothing if it does not end. Escapes are skipped as Pygments does it.
+fn string_end(t: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < t.len() {
+        if t[i] == '"' { return .Some(i + 1) }
+        if t[i] != '\\' { i += 1; continue }
+        i += 1
+        if i >= t.len() { return .None }
+        if t[i] != 'u' { i += char_len(t, i); continue }
+        i += 1
+        let left: u64 = 4
+        while left > 0 && i < t.len() {
+            let hex = std.enc.hex_nibble(t[i]) is .Some(_)
+            i += char_len(t, i)
+            left = if hex { left - 1 } else { 0 }
+        }
+    }
+    .None
+}
+
+/// Colours JSON, right or wrong, without changing it. Everything is painted on return, unlike with `json_body`.
+pub fn json_tokens(t: [u8], mut p: httpie.paint.Painter) {
+    // Strings wait here until it is clear whether they are keys.
+    let queue: Vec<Waiting> = []
+    let at: u64 = 0
+    while at < t.len() {
+        let b = t[at]
+        let end = at + 1
+        if b == '"' {
+            end = string_end(t, at) ?? {
+                release(mut p, t, mut queue, false)
+                p.token(httpie.styles.T_ERROR, t[at..])
+                return
+            }
+            queue.push(Waiting { kind: httpie.styles.T_LITERAL_STRING_DOUBLE, from: at, end })
+        } else if is_space(b) {
+            while end < t.len() && is_space(t[end]) { end += 1 }
+            if queue.len() > 0 { queue.push(Waiting { kind: httpie.styles.T_TEXT_WHITESPACE, from: at, end }) } else { p.token(httpie.styles.T_TEXT_WHITESPACE, t[at..end]) }
+        } else if b == 'f' || b == 'n' || b == 't' {
+            release(mut p, t, mut queue, false)
+            while end < t.len() && is_word_byte(t[end]) { end += 1 }
+            p.token(httpie.styles.T_KEYWORD_CONSTANT, t[at..end])
+        } else if b == '-' || is_digit(b) {
+            release(mut p, t, mut queue, false)
+            let float = false
+            while end < t.len() {
+                if t[end] == '.' || t[end] == 'e' || t[end] == 'E' || t[end] == '+' { float = true } else if t[end] != '-' && !is_digit(t[end]) { break }
+                end += 1
+            }
+            p.token(if float { httpie.styles.T_LITERAL_NUMBER_FLOAT } else { httpie.styles.T_LITERAL_NUMBER_INTEGER }, t[at..end])
+        } else if b == ':' || is_mark(b) {
+            release(mut p, t, mut queue, b == ':')
+            while end < t.len() && is_mark(t[end]) { end += 1 }
+            p.token(httpie.styles.T_PUNCTUATION, t[at..end])
+        } else if b == '/' {
+            let next: u8 = if end < t.len() { t[end] } else { 0 }
+            if next == '/' {
+                end = std.bytes.find_byte(t, at, t.len(), '\n')
+                if queue.len() > 0 { queue.push(Waiting { kind: httpie.styles.T_COMMENT_SINGLE, from: at, end }) } else { p.token(httpie.styles.T_COMMENT_SINGLE, t[at..end]) }
+            } else if next == '*' {
+                end = at + 2
+                while end + 1 < t.len() && !(t[end] == '*' && t[end + 1] == '/') { end += 1 }
+                if end + 1 >= t.len() {
+                    release(mut p, t, mut queue, false)
+                    p.token(httpie.styles.T_ERROR, t[at..])
+                    return
+                }
+                end += 2
+                if queue.len() > 0 { queue.push(Waiting { kind: httpie.styles.T_COMMENT_MULTILINE, from: at, end }) } else { p.token(httpie.styles.T_COMMENT_MULTILINE, t[at..end]) }
+            } else {
+                release(mut p, t, mut queue, false)
+                p.token(httpie.styles.T_ERROR, t[at..end])
+            }
+        } else {
+            release(mut p, t, mut queue, false)
+            end = at + char_len(t, at)
+            p.token(httpie.styles.T_ERROR, t[at..end])
+        }
+        at = end
+    }
+    release(mut p, t, mut queue, false)
+}
+
+fn is_word(t: [u8], at: u64, word: str) -> bool {
+    if at + word.len() >= t.len() { return false }
+    for i in 0..word.len() { if t[at + i] | 32 != word.byte(i) { return false } }
+    true
+}
+
+/// Where JSON starts in `t` if something else comes first, else 0.
+pub fn json_start(t: [u8]) -> u64 {
+    let end: u64 = 0
+    while end < t.len() && t[end] != '{' && t[end] != '[' && t[end] != '"' { end += 1 }
+    if end == 0 { return 0 }
+    if end + 1 < t.len() { return end }
+    // Then the last `true`, `false` or `null` that has something before and after it.
+    let at = end
+    while at > 1 {
+        at -= 1
+        if is_word(t, at, "true") || is_word(t, at, "false") || is_word(t, at, "null") { return at }
+    }
+    0
+}
+
+/// `t` is tidy text.
+fn json_body(t: [u8], mut p: httpie.paint.Painter) {
+    let from = json_start(t)
+    p.token(httpie.styles.T_ERROR, t[..from])
+    json_tokens(t[from..], mut p)
+}
+
+/// The key listed for `name` in one of the tables of `httpie.lexers`.
+fn listed(table: str, name: str) -> Option<Lexer> {
+    if name.len() == 0 { return .None }
+    let at: u64 = 0
+    let want = "$name="
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), ' ')
+        if std.bytes.starts_with(table[at..end], want) {
+            let key = table[at + want.len()..end].clone()
+            if key == "j" { return .Some(Lexer { kind: JSON }) }
+            // Without rules for this language the text stays plain.
+            if key == "t" || key == "?" { return .Some(Lexer { kind: TEXT }) }
+            return .Some(Lexer { kind: TABLE, index: std.num.parse_u64(key) ?? 0 })
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Picks the rules for a media type. `valid_json` says that the body is JSON and `--json` was given.
+pub fn lexer_for(mime: str, valid_json: bool) -> Option<Lexer> {
+    let slash = mime.find("/") ?? return .None
+    let kind = mime[..slash].clone()
+    let sub = mime[slash + 1..].clone()
+    let types: Vec<str> = [mime.clone()].to_vec()
+    let names: Vec<str> = []
+    if httpie.url.first(sub, "+") is .Some(plus) {
+        for part in [sub[..plus].clone(), sub[plus + 1..].clone()] {
+            types.push("$kind/$part")
+            names.push(part.clone())
+        }
+    } else { names.push(sub.clone()) }
+    if httpie.url.first(sub, "json") is .Some(_) { names.push("json") }
+    let found: Option<Lexer> = .None
+    for t in types { if found is .None { found = listed(httpie.lexers.MIMES, t) } }
+    if found is .None { for n in names { if listed(httpie.lexers.NAMES, std.text.lower(n)) is .Some(l) { found = .Some(l) } } }
+    if valid_json {
+        let plain = if found is .Some(l) { l.kind == TEXT } else { true }
+        if plain { return .Some(Lexer { kind: JSON }) }
+    }
+    found
+}
+
+pub fn Lexer.is_json(l: Lexer) -> bool { l.kind == JSON }
+
+/// Paints a whole body.
+pub fn Lexer.paint(l: Lexer, text: [u8], mut p: httpie.paint.Painter) {
+    let t = tidy(text)
+    if l.kind == JSON { json_body(t.view_of(), mut p) }
+    else if l.kind == TEXT { p.token(httpie.styles.T_TEXT, t.view_of()) }
+    else { httpie.lex.paint(l.index, t.view_of(), mut p) }
+}

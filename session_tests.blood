@@ -1,0 +1,50 @@
+namespace httpie.session
+
+/// `HTTPIE_CONFIG_DIR` is not needed: the folder is given.
+test "a session is kept in the original's file format" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("httpie-session")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir = td.join("c")?
+        let now: f64 = 1000000.0
+        let s = open(dir, "me", "x.test:80")?
+        assert s.is_new()
+        let sent: Vec<httpie.fields.Field> = [httpie.fields.of("X-A", "1"), httpie.fields.of("Content-Type", "a/b"), httpie.fields.of("If-Match", "z")]
+        s.take_headers(mut sent, now)
+        s.set_auth("basic", .Some("u:p"))
+        s.jar.set(httpie.cookies.Cookie { name: "c", value: .Some("1") })
+        s.save(true)?
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/sessions/x.test_80/me.json")?)
+        for part in ["\"__meta__\": {", "\"httpie\": \"3.2.4\"", "\"raw_auth\": \"u:p\"", "\"type\": \"basic\"", "\"name\": \"X-A\"", "\"name\": \"c\""] { assert text.contains(part) }
+        assert !text.contains("Content-Type") && !text.contains("If-Match")
+        let back = open(dir, "me", "x.test:80")?
+        assert !back.is_new() && back.headers.len() == 1 && back.jar.all.len() == 1
+        assert back.auth() is .Some(a) && a.user == "u" && a.password == "p"
+    }
+}
+
+test "old files keep their layout until upgraded" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("httpie-session")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("old.json")?
+        std.sys.Fs.write(path, std.bytes.of_str("{\"__meta__\": {\"httpie\": \"3.0.2\"}, \"auth\": {}, \"cookies\": {\"a\": {\"value\": \"1\"}}, \"headers\": {\"X\": \"y\"}}"))?
+        let s = open("", path, "x.test")?
+        assert s.headers.len() == 1 && s.jar.all.len() == 1
+        s.save(false)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(path)?).contains("\"cookies\": {")
+        assert s.upgrade("x.test", false)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(path)?).contains("\"cookies\": [")
+        assert is_newer("3.2.0", "3.1.9") && !is_newer("3.1.0", "3.1.0")
+    }
+}
+
+test "a broken session file is reported" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("httpie-session")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("bad.json")?
+        std.sys.Fs.write(path, std.bytes.of_str("{"))?
+        assert (try open("", path, "x.test")) is .Err(_)
+    }
+}

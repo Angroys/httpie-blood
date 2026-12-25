@@ -1,0 +1,66 @@
+/// Generated: the options of HTTPie, in its own order.
+/// Copyright (c) 2012-2022 Jakub Roztocil and contributors, under the BSD licence in LICENSE.
+namespace httpie.spec
+
+/// Each line: names, the setting, what the option does, whether a value follows, a fixed value.
+pub const OPTIONS: str = """
+--json -j|request_type|const|0|json
+--form -f|request_type|const|0|form
+--multipart|request_type|const|0|multipart
+--boundary|boundary|value|1|
+--raw|raw|value|1|
+--compress -x|compress|count|0|
+--pretty|prettify|value|1|
+--style -s|style|value|1|
+--no-unsorted|format_options|append|0|headers.sort:true,json.sort_keys:true
+--no-sorted|format_options|append|0|headers.sort:false,json.sort_keys:false
+--unsorted|format_options|append|0|headers.sort:false,json.sort_keys:false
+--sorted|format_options|append|0|headers.sort:true,json.sort_keys:true
+--response-charset|response_charset|value|1|
+--response-mime|response_mime|value|1|
+--format-options|format_options|append|1|
+--print -p|output_options|value|1|
+--headers -h|output_options|const|0|h
+--meta -m|output_options|const|0|m
+--body -b|output_options|const|0|b
+--verbose -v|verbose|count|0|
+--all|all|true|0|
+--history-print -P|output_options_history|value|1|
+--stream -S|stream|true|0|
+--output -o|output_file|value|1|
+--download -d|download|true|0|
+--continue -c|download_resume|true|0|
+--quiet -q|quiet|count|0|
+--session|session|value|1|
+--session-read-only|session_read_only|value|1|
+--auth -a|auth|value|1|
+--auth-type -A|auth_type|value|1|
+--ignore-netrc|ignore_netrc|true|0|
+--offline|offline|true|0|
+--proxy|proxy|append|1|
+--follow -F|follow|true|0|
+--max-redirects|max_redirects|value|1|
+--max-headers|max_headers|value|1|
+--timeout|timeout|value|1|
+--check-status|check_status|true|0|
+--path-as-is|path_as_is|true|0|
+--chunked|chunked|true|0|
+--verify|verify|value|1|
+--ssl|ssl_version|value|1|
+--ciphers|ciphers|value|1|
+--cert|cert|value|1|
+--cert-key|cert_key|value|1|
+--cert-key-pass|cert_key_pass|value|1|
+--ignore-stdin -I|ignore_stdin|true|0|
+--help|help|help|0|
+--manual|manual|manual|0|
+--version|version|version|0|
+--traceback|traceback|true|0|
+--default-scheme|default_scheme|value|1|
+--debug|debug|true|0|
+"""
+
+/// Every option name, in the order they are searched.
+pub const ORDER: str = "--json -j --form -f --multipart --boundary --raw --compress -x --pretty --style -s --no-unsorted --no-sorted --unsorted --sorted --response-charset --response-mime --format-options --print -p --headers -h --meta -m --body -b --verbose -v --all --history-print -P --stream -S --output -o --download -d --continue -c --quiet -q --session --session-read-only --auth -a --auth-type -A --ignore-netrc --offline --proxy --follow -F --max-redirects --max-headers --timeout --check-status --path-as-is --chunked --verify --ssl --ciphers --cert --cert-key --cert-key-pass --ignore-stdin -I --help --manual --version --traceback --default-scheme --debug"
+
+pub const STYLES: str = "abap algol algol_nu arduino auto autumn borland bw coffee colorful default dracula emacs friendly friendly_grayscale fruity github-dark gruvbox-dark gruvbox-light igor inkpot lightbulb lilypond lovelace manni material monokai murphy native night-owl nord nord-darker one-dark paraiso-dark paraiso-light pastie perldoc pie pie-dark pie-light rainbow_dash rrt sas solarized solarized-dark solarized-light staroffice stata-dark stata-light tango trac vim vs xcode zenburn"

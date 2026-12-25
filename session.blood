@@ -1,0 +1,262 @@
+/// Session files: headers, cookies and credentials kept between requests, in HTTPie's own format.
+namespace httpie.session
+
+const HELP: str = "https://httpie.io/docs#sessions"
+const ABOUT: str = "HTTPie session file"
+
+pub struct Session {
+    path: str
+    /// The name, or the path if the session is a file the user chose.
+    id: str
+    /// The host without its port.
+    host: str
+    by_path: bool
+    was_there: bool
+    /// The file as read, with everything in it that is not understood here.
+    file: httpie.data.Value
+    pub headers: Vec<httpie.fields.Field> = []
+    pub jar: httpie.cookies.Jar = httpie.cookies.Jar {}
+    /// Files from before 3.1 and 3.2 hold objects instead of lists, and stay that way until upgraded.
+    old_cookies: bool = false
+    old_headers: bool = false
+    /// A message about an old layout, if one is due.
+    pub warning: str = ""
+}
+
+fn blank() -> httpie.data.Value {
+    let auth: httpie.data.Value = .Map { entries: [] }
+    auth.set("type", httpie.data.null())
+    auth.set("username", httpie.data.null())
+    auth.set("password", httpie.data.null())
+    let v: httpie.data.Value = .Map { entries: [] }
+    v.set("headers", .List { items: [] })
+    v.set("cookies", .List { items: [] })
+    v.set("auth", auth)
+    v
+}
+
+/// `host` may have a port.
+pub fn open(config_dir: str, name: str, host: str) -> Session needs { std.sys.Env, std.sys.Fs } fails { httpie.config.Broken } {
+    let by_path = name.contains("/")
+    let path = if by_path { httpie.config.tidy(httpie.config.expand(name)) } else { "$config_dir/sessions/${std.text.replace(host, ":", "_")}/$name.json" }
+    let s = Session {
+        path: path.clone()
+        id: if by_path { path.clone() } else { name.clone() }
+        host: host[..host.find(":") ?? host.len()].clone()
+        by_path
+        was_there: std.sys.Fs.exists(path) ?? false
+        file: blank()
+    }
+    if httpie.config.read("session", path)? is .Some(v) {
+        let kind = match v { .Map { .. } => "", .List { .. } => "list", .Text { .. } => "str", .Raw { text } => if text == "null" { "NoneType" } else if text == "true" || text == "false" { "bool" } else if text.contains(".") { "float" } else { "int" } }
+        if kind.len() > 0 { fail httpie.config.Broken { why: "AttributeError: '$kind' object has no attribute 'get'", plain: true } }
+        s.load(v)
+    }
+    s
+}
+
+fn text_or(v: Option<httpie.data.Value>, other: str) -> str {
+    if v is .Some(x) { return x.as_text() ?? other }
+    other.clone()
+}
+
+fn cookie_of(name: str, v: httpie.data.Value) -> httpie.cookies.Cookie {
+    let c = httpie.cookies.Cookie { name: name.clone(), value: .Some(text_or(v.get("value"), "")) }
+    if v.get("value") is .Some(x) && x.is_null() { c.value = .None }
+    if v.get("domain") is .Some(d) { if d.is_null() { c.unbound = true } else { c.domain = d.as_text() ?? "" } }
+    c.path = text_or(v.get("path"), "/")
+    if v.get("secure") is .Some(x) { c.secure = x.holds() }
+    if v.get("expires") is .Some(x) && x is .Raw { text } && text != "null" { c.expires = .Some(text.clone()) }
+    c
+}
+
+fn Session.load(mut s: Session, v: httpie.data.Value) {
+    if v is .Map { entries } { for e in entries { s.file.set(e.key, e.value.clone()) } }
+    if v.get("cookies") is .Some(all) {
+        match all {
+            .List { items } => for i in items { s.jar.set(cookie_of(text_or(i.get("name"), ""), i)) },
+            .Map { entries } => {
+                s.old_cookies = true
+                let loose = false
+                for e in entries {
+                    if text_or(e.value.get("domain"), "") == "" && !(e.value.get("domain") is .Some(d) && d.is_null()) { loose = true }
+                    s.jar.set(cookie_of(e.key, e.value))
+                }
+                if loose { s.warning = s.cookie_warning() }
+            },
+            _ => {},
+        }
+    }
+    if v.get("headers") is .Some(all) {
+        match all {
+            .List { items } => for i in items { s.headers.push(httpie.fields.of(text_or(i.get("name"), ""), text_or(i.get("value"), ""))) },
+            .Map { entries } => {
+                s.old_headers = true
+                for e in entries { httpie.fields.put(mut s.headers, httpie.fields.of(e.key, e.value.as_text() ?? "")) }
+                if entries.len() > 0 && s.warning.len() == 0 { s.warning = s.header_warning() }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn Session.cookie_warning(s: Session) -> str {
+    let out = "Outdated layout detected for the current session. Please consider updating it,\nin order to not get affected by potential security problems.\n\nFor fixing the current session:\n\n    With binding all cookies to the current host (secure):\n        $$ httpie cli sessions upgrade --bind-cookies ${s.host} ${s.id}\n\n    Without binding cookies (leaving them as is) (insecure):\n        $$ httpie cli sessions upgrade ${s.host} ${s.id}\n"
+    if !s.by_path { out.push("\nFor fixing all named sessions:\n\n    With binding all cookies to the current host (secure):\n        $$ httpie cli sessions upgrade-all --bind-cookies\n\n    Without binding cookies (leaving them as is) (insecure):\n        $$ httpie cli sessions upgrade-all\n") }
+    out.push("\nSee https://pie.co/docs/security for more information.")
+    out
+}
+
+fn Session.header_warning(s: Session) -> str {
+    let out = "Outdated layout detected for the current session. Please consider updating it,\nin order to use the latest features regarding the header layout.\n\nFor fixing the current session:\n\n    $$ httpie cli sessions upgrade ${s.host} ${s.id}\n"
+    if !s.by_path { out.push("\nFor fixing all named sessions:\n\n    $$ httpie cli sessions upgrade-all\n") }
+    out.push("\nSee $$INSERT_LINK for more information.")
+    out
+}
+
+pub fn Session.is_new(s: Session) -> bool { !s.was_there }
+
+/// Remembers the headers of a request. Cookies among them move to the jar and leave `sent`.
+pub fn Session.take_headers(mut s: Session, mut sent: Vec<httpie.fields.Field>, now: f64) {
+    let new: Vec<httpie.fields.Field> = []
+    let left: Vec<httpie.fields.Field> = []
+    for f in sent {
+        let low = std.text.lower(f.name)
+        if !f.unset && low == "cookie" {
+            for c in httpie.cookies.typed(f.value, now) { s.jar.set(c) }
+            continue
+        }
+        left.push(f.clone())
+        if f.unset || low.starts_with("content-") || low.starts_with("if-") { continue }
+        if low == "user-agent" && f.value.starts_with("HTTPie/") { continue }
+        new.push(f.clone())
+    }
+    sent = left
+    let count = new.len()
+    for old in s.headers {
+        let replaced = false
+        for i in 0..count { if httpie.fields.same(new[i].name, old.name) { replaced = true } }
+        if !replaced { new.push(old.clone()) }
+    }
+    s.headers = new
+}
+
+pub fn Session.set_auth(mut s: Session, kind: str, raw: Option<str>) {
+    let a: httpie.data.Value = .Map { entries: [] }
+    a.set("type", httpie.data.text(kind))
+    a.set("raw_auth", httpie.data.maybe(raw))
+    s.file.set("auth", a)
+}
+
+pub fn Session.auth(s: Session) -> Option<httpie.auth.Auth> {
+    let a = s.file.get("auth") ?? return .None
+    let kind = text_or(a.get("type"), "")
+    if kind.len() == 0 { return .None }
+    if a.get("raw_auth") is .Some(raw) {
+        let text = raw.as_text() ?? ""
+        if kind == "bearer" { return .Some(httpie.auth.Auth { kind, user: text }) }
+        let (user, password) = httpie.auth.split(text)
+        return .Some(httpie.auth.Auth { kind, user, password: password ?? "" })
+    }
+    .Some(httpie.auth.Auth { kind, user: text_or(a.get("username"), ""), password: text_or(a.get("password"), "") })
+}
+
+fn cookie_value(c: httpie.cookies.Cookie, named: bool) -> httpie.data.Value {
+    let v: httpie.data.Value = .Map { entries: [] }
+    if named { v.set("name", httpie.data.text(c.name)) }
+    v.set("domain", if c.unbound && c.domain.len() == 0 { httpie.data.null() } else { httpie.data.text(c.domain) })
+    v.set("expires", if c.expires is .Some(t) { .Raw { text: t.clone() } } else { httpie.data.null() })
+    v.set("path", httpie.data.text(c.path))
+    v.set("secure", httpie.data.flag(c.secure))
+    v.set("value", httpie.data.maybe(c.value))
+    v
+}
+
+pub fn Session.save(mut s: Session, bump: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta: httpie.data.Value = s.file.get("__meta__") ?? .Map { entries: [] }
+    if bump || meta.get("httpie") is .None { meta.set("httpie", httpie.data.text(httpie.say.VERSION)) }
+    meta.set("help", httpie.data.text(HELP))
+    meta.set("about", httpie.data.text(ABOUT))
+    s.file.set("__meta__", meta)
+    if s.old_cookies {
+        let v: httpie.data.Value = .Map { entries: [] }
+        for c in s.jar.sorted() { v.set(c.name, cookie_value(c, false)) }
+        s.file.set("cookies", v)
+    } else {
+        let items: Vec<httpie.data.Value> = []
+        for c in s.jar.sorted() { items.push(cookie_value(c, true)) }
+        s.file.set("cookies", .List { items })
+    }
+    if s.old_headers {
+        let v: httpie.data.Value = .Map { entries: [] }
+        for h in s.headers { v.set(h.name, httpie.data.text(h.value)) }
+        s.file.set("headers", v)
+    } else {
+        let items: Vec<httpie.data.Value> = []
+        for h in s.headers {
+            let v: httpie.data.Value = .Map { entries: [] }
+            v.set("name", httpie.data.text(h.name))
+            v.set("value", httpie.data.text(h.value))
+            items.push(v)
+        }
+        s.file.set("headers", .List { items })
+    }
+    let dir = s.path[..s.path.rfind("/") ?? 0].clone()
+    if dir.len() > 0 { make_dirs(dir)? }
+    std.sys.Fs.write(s.path, std.bytes.of_str("${s.file.write()}\n"))?
+    s.was_there = true
+}
+
+/// Only the last folder is private, as Python's `mkdir(parents=True)` does it.
+fn make_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir) ?? false { return }
+    let up = dir[..dir.rfind("/") ?? 0].clone()
+    if up.len() > 0 { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+}
+
+fn version_parts(v: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in v.clone().split(".") {
+        let digits = ""
+        for i in 0..p.len() { if p.byte(i) >= '0' && p.byte(i) <= '9' { digits.push_byte(p.byte(i)) } else { break } }
+        out.push(std.num.parse_i64(digits) ?? 0)
+    }
+    out
+}
+
+pub fn is_newer(a: str, b: str) -> bool {
+    let x = version_parts(a)
+    let y = version_parts(b)
+    for i in 0..3u64 {
+        let m: i64 = if i < x.len() { x[i] } else { 0 }
+        let n: i64 = if i < y.len() { y[i] } else { 0 }
+        if m != n { return m > n }
+    }
+    false
+}
+
+/// The name in messages of the upgrade command.
+pub fn Session.title(s: Session) -> str {
+    let base = s.path[(if httpie.url.last(s.path, "/") is .Some(at) { at + 1 } else { 0 })..].clone()
+    if httpie.url.last(base, ".") is .Some(at) && at > 0 { base[..at].clone() } else { base }
+}
+
+/// Brings the layout up to date. False if there is nothing to do.
+pub fn Session.upgrade(mut s: Session, host: str, bind: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let version = httpie.say.VERSION
+    if s.file.get("__meta__") is .Some(m) && m.get("httpie") is .Some(v) { version = v.as_text() ?? version }
+    let cookies = is_newer("3.1.0", version)
+    let headers = is_newer("3.2.0", version)
+    if !cookies && !headers { return false }
+    if cookies && s.old_cookies {
+        for i in 0..s.jar.all.len() {
+            if s.jar.all[i].domain.len() > 0 { continue }
+            if bind { s.jar.all[i].domain = host.clone() } else { s.jar.all[i].unbound = true }
+        }
+        s.old_cookies = false
+    }
+    s.old_headers = false
+    s.save(true)?
+    true
+}

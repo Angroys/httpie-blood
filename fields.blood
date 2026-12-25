@@ -1,0 +1,126 @@
+/// Header lists: names compare without case, may repeat and keep their order.
+namespace httpie.fields
+
+/// `unset` marks a header the user wants left out (`Name:`).
+pub struct Field { pub name: str, pub value: str, pub unset: bool = false }
+
+pub fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        let low = x | 32
+        if low != (y | 32) || low < 'a' || low > 'z' { return false }
+    }
+    true
+}
+
+pub fn of(name: str, value: str) -> Field { Field { name: name.clone(), value: value.clone() } }
+
+/// The first value that is not unset.
+pub fn get(fields: Vec<Field>, name: str) -> Option<str> {
+    for f in fields { if same(f.name, name) { return if f.unset { .None } else { .Some(f.value.clone()) } } }
+    .None
+}
+
+/// Whether the name occurs, even as unset.
+pub fn has(fields: Vec<Field>, name: str) -> bool {
+    for f in fields { if same(f.name, name) { return true } }
+    false
+}
+
+pub fn drop_all(mut fields: Vec<Field>, name: str) {
+    let out: Vec<Field> = []
+    for f in fields { if !same(f.name, name) { out.push(f.clone()) } }
+    fields = out
+}
+
+/// Removes the first one with this name.
+pub fn drop_first(mut fields: Vec<Field>, name: str) {
+    let out: Vec<Field> = []
+    let done = false
+    for f in fields {
+        if !done && same(f.name, name) { done = true; continue }
+        out.push(f.clone())
+    }
+    fields = out
+}
+
+/// Puts `to` where the first one was, or at the end, and drops the other ones.
+pub fn put(mut fields: Vec<Field>, to: Field) {
+    let out: Vec<Field> = []
+    let done = false
+    for f in fields {
+        if !same(f.name, to.name) { out.push(f.clone()); continue }
+        if !done { out.push(to.clone()); done = true }
+    }
+    if !done { out.push(to.clone()) }
+    fields = out
+}
+
+pub fn set(mut fields: Vec<Field>, name: str, value: str) { put(mut fields, of(name, value)) }
+
+/// Adds one more value; an earlier "unset" is forgotten, and a new one replaces every value.
+pub fn add(mut fields: Vec<Field>, f: Field) {
+    if f.unset { put(mut fields, f); return }
+    for e in fields { if same(e.name, f.name) && e.unset { drop_first(mut fields, f.name); break } }
+    fields.push(f.clone())
+}
+
+/// Replaces values one by one, in place, and appends the ones there was no old value for.
+pub fn update(mut fields: Vec<Field>, new: Vec<Field>) {
+    let used: Vec<bool> = []
+    for _ in fields { used.push(false) }
+    for f in new {
+        let at = fields.len()
+        for i in 0..fields.len() {
+            if !used[i] && same(fields[i].name, f.name) { at = i; break }
+        }
+        if at < fields.len() { fields[at] = f.clone(); used[at] = true } else { fields.push(f.clone()); used.push(true) }
+    }
+    let out: Vec<Field> = []
+    for i in 0..fields.len() {
+        if !used[i] {
+            let replaced = false
+            for f in new { if same(f.name, fields[i].name) { replaced = true; break } }
+            if replaced { continue }
+        }
+        out.push(fields[i].clone())
+    }
+    fields = out
+}
+
+/// The type and the parameters of a `Content-Type` value. Names are in lower case, values without quotes.
+pub fn content_type(value: str) -> (str, Vec<(str, str)>) {
+    let kind = ""
+    let params: Vec<(str, str)> = []
+    let at: u64 = 0
+    for part in value.clone().split(";") {
+        let p = std.text.trim(part.clone())
+        at += 1
+        if at == 1 { kind = p; continue }
+        if p.len() == 0 { continue }
+        let eq = p.find("=") ?? p.len()
+        let name = std.text.lower(strip(p[..eq].clone()))
+        let v = if eq < p.len() { strip(p[eq + 1..].clone()) } else { "" }
+        params.push((name, v))
+    }
+    (kind, params)
+}
+
+fn strip(s: str) -> str {
+    let from: u64 = 0
+    let end = s.len()
+    while from < end && (s.byte(from) == '"' || s.byte(from) == '\'' || s.byte(from) == ' ') { from += 1 }
+    while end > from && (s.byte(end - 1) == '"' || s.byte(end - 1) == '\'' || s.byte(end - 1) == ' ') { end -= 1 }
+    s[from..end].clone()
+}
+
+/// The charset a message names, or nothing.
+pub fn charset(fields: Vec<Field>) -> str {
+    let (_, params) = content_type(get(fields, "Content-Type") ?? "")
+    let out = ""
+    for p in params { if p.0 == "charset" { out = p.1.clone() } }
+    out
+}

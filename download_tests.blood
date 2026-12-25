@@ -1,0 +1,28 @@
+namespace httpie.download
+
+fn range(header: Option<str>, from: u64) -> str { try { "${total(header, from)?}" } catch { b => b.why } }
+
+test "resuming checks the range" {
+    assert range(.Some("bytes 100-199/200"), 100) == "200"
+    assert range(.Some("bytes 100-199/*"), 100) == "200"
+    assert range(.None, 100).contains("Missing Content-Range")
+    for bad in ["beers 100-199/200", "bytes 100-199/199", "bytes 100-99/199", "bytes 100-100/200", "bytes 50-199/200"] { assert range(.Some(bad.clone()), 100).starts_with("ContentRangeError: ") }
+}
+
+fn name(url: str, kind: str, disposition: str) -> str needs { std.sys.Fs } {
+    let f: Vec<httpie.fields.Field> = []
+    if kind.len() > 0 { f.push(httpie.fields.of("Content-Type", kind)) }
+    if disposition.len() > 0 { f.push(httpie.fields.of("Content-Disposition", disposition)) }
+    pick_name(httpie.url.parse(url, "", false) ?? return "bad", f)
+}
+
+test "file names stay in the current folder" {
+    provide { std.sys.Host } {
+        assert name("http://x.y/foo", "text/plain", "") == "foo.txt"
+        assert name("http://x.y/foo.csv", "text/plain", "") == "foo.csv"
+        assert name("http://x.y/", "text/html; charset=UTF-8", "") == "index.html"
+        assert name("http://x.y/", "", "attachment; filename=hello-WORLD_123.txt") == "hello-WORLD_123.txt"
+        assert name("http://x.y/", "", "attachment; filename=\".hidden.txt\"") == "hidden.txt"
+        for evil in ["attachment; filename=/etc/pass", "attachment; filename=../../pass", "attachment; filename=\"a/b/pass\""] { assert name("http://x.y/", "", evil) == "pass" }
+    }
+}

@@ -1,0 +1,126 @@
+/// httpie-blood's addition to Blood's TLS client: answering a CertificateRequest (RFC 8446 §4.4.2,
+/// §4.4.3) with a client certificate.
+namespace httpie.tls
+
+/// Reads a PEM certificate chain, leaf first, and its unencrypted PEM key.
+pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8], seed: [u8; 32]) -> ClientIdentity fails { ServerConfigError } {
+    let chain = cfg_chain_pem(hs_pem_blocks(chain_pem, true))?
+    let leaf_key = x509_loose_key(chain[0].view_of()) ?? fail ServerConfigError.BadChain { fault: CertError.BadEncoding, depth: 0 }
+    let key = ServerKey.from_pem(hs_pem_blocks(key_pem, false))?
+    if !key.matches(leaf_key, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    let shared = srv_share_key(move key)
+    let SharedServerKey { kind, secret } = shared
+    ClientIdentity { chain, kind, secret, seed }
+}
+
+/// The certificates of a PEM file, or its first private key. Like OpenSSL, skips everything else.
+priv fn hs_pem_blocks(pem: [u8], certificates: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let taking = false
+    while at < pem.len {
+        let line: PemLine = pem_line(pem, at)
+        let next = line.next
+        if pem_label(pem, line, PEM_BEGIN) is .Some(label) {
+            let name = pem[label.from..label.to]
+            taking = if certificates { std.bytes.eq(name, PEM_CERTIFICATE) } else { std.bytes.ends_with(name, "PRIVATE KEY") }
+        }
+        if taking { for b in pem[at..next] { out.push(b) } }
+        if taking && pem_label(pem, line, PEM_END) is .Some(_) {
+            taking = false
+            if !certificates { break }
+        }
+        at = next
+    }
+    out
+}
+
+/// The public key of a certificate of any version, without a judgement of the certificate: for
+/// the user's own certificate, and for servers whose certificate the user chose not to check.
+priv fn x509_loose_key(der: [u8]) -> Option<PublicKey> {
+    try { x509_loose(der)?.0 } catch { BadDer { .. } => Option.None }
+}
+
+/// Whether a certificate names itself as its issuer.
+priv fn x509_is_own_issuer(der: [u8]) -> bool {
+    try { x509_loose(der)?.1 } catch { BadDer { .. } => false }
+}
+
+priv fn x509_loose(der: [u8]) -> (Option<PublicKey>, bool) fails { BadDer } {
+    if der.len > 0xffffffff { fail BadDer { at: 0 } }
+    let top: DerReader = DerReader.new(der)
+    let outer: DerReader = top.enter(top.expect(der, DER_SEQUENCE)?)?
+    let tbs: DerReader = outer.enter(outer.expect(der, DER_SEQUENCE)?)?
+    if x509_next_is(tbs, der, X509_VERSION) { let _version = tbs.next(der)? }
+    let _serial = tbs.next(der)?
+    let _algorithm = tbs.next(der)?
+    let issuer = tbs.next(der)?
+    let _validity = tbs.next(der)?
+    let subject = tbs.next(der)?
+    let spki: DerItem = tbs.expect(der, DER_SEQUENCE)?
+    let same = std.bytes.eq(span_bytes(der, issuer.whole), span_bytes(der, subject.whole))
+    (x509_read_key(tbs, der, spki, X509Role.Anchor)?, same)
+}
+
+/// The scheme codes a key can sign with, best first.
+priv fn hs_identity_codes(kind: ServerKeyKind) -> Vec<u16> {
+    match kind {
+        .Ed25519 => [0x0807]
+        .P256 => [0x0403]
+        .P384 => [0x0503]
+        .Rsa => [0x0804, 0x0805, 0x0806]
+    }
+}
+
+/// Sends Certificate and CertificateVerify. Returns false, with nothing sent, if there is no
+/// certificate or the server takes no signature its key can make.
+priv fn hs_send_identity(mut flight: Flight, mut tx: std.bytes.Bytes) -> bool {
+    let id = if flight.cfg.identity is .Some(found) { found.clone() } else { return false }
+    let chosen: Option<SigScheme> = .None
+    for code in hs_identity_codes(id.kind) {
+        if chosen is .None && flight.cert_schemes.contains(code) { chosen = SigScheme.from_code(code) }
+    }
+    let scheme = chosen ?? return false
+
+    let cert = std.bytes.Bytes.new()
+    cert.push_byte(HS_CERTIFICATE)
+    let body: u64 = hs_open_len(mut cert, 3)
+    cert.push_byte(0)
+    let list: u64 = hs_open_len(mut cert, 3)
+    for der in id.chain {
+        let entry: u64 = hs_open_len(mut cert, 3)
+        cert.push_bytes(der.view_of())
+        hs_close_len(mut cert, entry, 3)
+        push_be16(mut cert, 0)
+    }
+    hs_close_len(mut cert, list, 3)
+    hs_close_len(mut cert, body, 3)
+    let signed_transcript = std.bytes.Bytes.new()
+
+    flight.transcript.update(cert.view_of())
+    let dlen: u64 = flight.transcript.alg().len()
+    let digest: [u8; 64] = [0; 64]
+    flight.transcript.finish_into(mut digest[0..dlen])
+    let input: [u8; 162] = [0; 162]
+    let n: u64 = certificate_verify_input_into(VerifySide.Client, digest[0..dlen], mut input)
+    signed_transcript.push_byte(HS_CERTIFICATE_VERIFY)
+    let verify: u64 = hs_open_len(mut signed_transcript, 3)
+    push_be16(mut signed_transcript, scheme.code())
+    let sig: u64 = hs_open_len(mut signed_transcript, 2)
+    let ok: bool = try {
+        sign_scheme_raw_into(id.kind, id.secret.view_of(), scheme, input[0..n], id.seed, mut signed_transcript)?
+        true
+    } catch { BadSignature { .. } => false }
+    // The Certificate is already in the transcript; without a signature the server will refuse.
+    hs_close_len(mut signed_transcript, sig, 2)
+    hs_close_len(mut signed_transcript, verify, 3)
+    srv_seal_flight(mut flight.write, cert.view_of(), mut tx)
+    if ok {
+        srv_seal_flight(mut flight.write, signed_transcript.view_of(), mut tx)
+        flight.transcript.update(signed_transcript.view_of())
+    }
+    true
+}

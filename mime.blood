@@ -1,0 +1,76 @@
+/// Media types of file names and the other way round, as Python's `mimetypes` finds them.
+namespace httpie.mime
+
+fn find(table: str, ext: str) -> Option<str> {
+    let at = httpie.url.first(" $table ", " $ext=") ?? return .None
+    let from = at + ext.len() + 1
+    let end = from
+    while end < table.len() && table.byte(end) != ' ' { end += 1 }
+    .Some(table[from..end].clone())
+}
+
+/// The system's own lists of types, last file first, as `(type, endings)`.
+fn system() -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<str>)> = []
+    let names: Vec<str> = []
+    for f in httpie.mimes.FILES.split(" ") { names.push(f.clone()) }
+    for name in names {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(name) ?? continue)
+        for l in text.split("\n") {
+            let line = l.clone()
+            if httpie.url.first(line, "#") is .Some(at) { line = line[..at].clone() }
+            let words: Vec<str> = []
+            for w in std.text.replace(line, "\t", " ").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+            if words.len() < 2 { continue }
+            out.push((words[0].clone(), words.slice(1, words.len())))
+        }
+    }
+    out
+}
+
+/// Splits a name into the part before the last ending and the ending, which may be empty.
+pub fn split_ext(name: str) -> (str, str) {
+    let from: u64 = if httpie.url.last(name, "/") is .Some(at) { at + 1 } else { 0 }
+    let dot = httpie.url.last(name, ".") ?? return (name.clone(), "")
+    let lead = from
+    while lead < name.len() && name.byte(lead) == '.' { lead += 1 }
+    if dot < lead { return (name.clone(), "") }
+    (name[..dot].clone(), name[dot..].clone())
+}
+
+/// The type, with `; charset=` and the encoding for compressed files, as HTTPie writes it.
+pub fn of_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let (base, ext) = split_ext(path)
+    while find(httpie.mimes.SUFFIXES, ext) is .Some(more) {
+        let again = split_ext("$base$more")
+        base = again.0
+        ext = again.1
+    }
+    let encoding: Option<str> = .None
+    if find(httpie.mimes.ENCODINGS, ext) is .Some(e) {
+        encoding = .Some(e)
+        ext = split_ext(base).1
+    }
+    if ext.len() < 2 { return .None }
+    let kind: Option<str> = .None
+    let own = system()
+    for e in [ext.clone(), std.text.lower(ext)] {
+        if kind is .Some(_) { break }
+        for s in own { for x in s.1 { if x == e[1..] { kind = .Some(s.0.clone()) } } }
+        if kind is .None { kind = find(httpie.mimes.TYPES, e) }
+    }
+    if kind is .None { kind = find(httpie.mimes.COMMON, ext) }
+    if kind is .None { kind = find(httpie.mimes.COMMON, std.text.lower(ext)) }
+    let k = kind ?? return .None
+    if encoding is .Some(e) { return .Some("$k; charset=$e") }
+    .Some(k)
+}
+
+/// The first ending for a type.
+pub fn extension(kind: str) -> Option<str> needs { std.sys.Fs } {
+    let k = std.text.lower(kind)
+    for pair in httpie.mimes.TYPES.split(" ") { if pair.ends_with("=$k") { return .Some(pair[..pair.find("=") ?? 0].clone()) } }
+    for s in system() { if s.0 == k { return .Some(".${s.1[0]}") } }
+    for pair in httpie.mimes.COMMON.split(" ") { if pair.ends_with("=$k") { return .Some(pair[..pair.find("=") ?? 0].clone()) } }
+    .None
+}

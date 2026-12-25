@@ -1,4 +1,4 @@
-namespace morhttp.items
+namespace httpie.items
 
 fn show(s: str) -> str { if parse(s) is .Some(i) { "${i.key}|${i.sep}|${i.value}" } else { "none" } }
 

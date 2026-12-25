@@ -1,5 +1,5 @@
 /// URLs: shorthand, escaping and redirect targets.
-namespace morhttp.url
+namespace httpie.url
 
 pub struct Url {
     pub https: bool
@@ -119,11 +119,63 @@ pub fn expand(typed: str, scheme: str) -> str {
     "$scheme://$s"
 }
 
+/// Digits as a port may have them: at most five after leading zeros.
+fn is_port(s: str) -> bool {
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == '0' { from += 1 }
+    for i in from..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s.len() - from <= 5
+}
+
+/// The host as it is sent, after the checks the original makes.
+fn check_host(typed: str, authority: str) -> str fails { BadUrl } {
+    for i in 0..typed.len() {
+        let b = typed.byte(i)
+        if b <= 32 || b == 127 { fail BadUrl { why: "InvalidURL: Failed to parse: Host ${httpie.args.repr(authority)} contains invalid character ${httpie.args.repr(typed[i..i + 1].clone())}" } }
+        if b == '%' {
+            let code = if i + 3 <= typed.len() { std.num.parse_u64_radix(typed[i + 1..i + 3].clone(), 16) ?? 256 } else { 256 }
+            if code > 255 { fail BadUrl { why: "InvalidURL: Failed to parse: ${httpie.args.repr(authority)} is not a valid host or port" } }
+            if code < 32 || code == 127 { fail BadUrl { why: "InvalidURL: Failed to parse: Host ${httpie.args.repr(typed)} contains invalid percent-encoded control character ${httpie.args.repr(typed[i..i + 3].clone())}" } }
+        }
+        if b == '[' || b == ']' || b == ':' { fail BadUrl { why: "InvalidURL: Failed to parse: ${httpie.args.repr(authority)} is not a valid host or port" } }
+    }
+    if typed.starts_with("*") || typed.starts_with(".") { fail BadUrl { why: "InvalidURL: URL has an invalid label." } }
+    let out = ""
+    for part in typed.split(".") {
+        if out.len() > 0 { out.push(".") }
+        let label = part.clone()
+        let ascii = true
+        let plain = true
+        for i in 0..label.len() {
+            if label.byte(i) > 127 { ascii = false } else if !is_unreserved(label.byte(i)) || label.byte(i) == '_' || label.byte(i) == '~' { plain = false }
+        }
+        if !ascii {
+            if !plain { fail BadUrl { why: "InvalidURL: Failed to parse: Name '$label' is not a valid IDNA label" } }
+            label = std.url.domain_to_ascii(label) ?? fail BadUrl { why: "InvalidURL: Failed to parse: Name '$label' is not a valid IDNA label" } }
+        out.push(unescaped(std.text.lower(label)))
+    }
+    out
+}
+
+/// Escapes in a host: those that are not needed go, the others get capital letters.
+fn unescaped(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 3 <= s.len() {
+            let code = (std.num.parse_u64_radix(s[i + 1..i + 3].clone(), 16) ?? 0).to_u8()
+            if is_unreserved(code) { out.push_byte(code) } else { out.push(std.text.upper(s[i..i + 3].clone())) }
+            i += 3
+        } else { out.push_byte(s.byte(i)); i += 1 }
+    }
+    out
+}
+
 /// Parses a full URL. `params` are added to its query already escaped.
 pub fn parse(full: str, params: str, keep_dots: bool) -> Url fails { BadUrl } {
-    let colon = full.find("://") ?? fail BadUrl { why: "Invalid URL '$full': No scheme supplied" }
+    let colon = full.find("://") ?? fail BadUrl { why: "MissingSchema: Invalid URL '$full': No scheme supplied" }
     let scheme = std.text.lower(full[..colon].clone())
-    if scheme != "http" && scheme != "https" { fail BadUrl { why: "No connection adapters were found for '$full'" } }
+    if scheme != "http" && scheme != "https" { fail BadUrl { why: "InvalidSchema: No connection adapters were found for '$full'" } }
     let rest = full[colon + 3..].clone()
     let hash = rest.find("#") ?? rest.len()
     rest = rest[..hash].clone()
@@ -140,20 +192,23 @@ pub fn parse(full: str, params: str, keep_dots: bool) -> Url fails { BadUrl } {
     let host = authority.clone()
     let port_at = authority.rfind(":") ?? authority.len()
     if authority.starts_with("[") {
-        let close = authority.find("]") ?? fail BadUrl { why: "Failed to parse: $full" }
+        let close = authority.find("]") ?? fail BadUrl { why: "InvalidURL: Failed to parse: $full" }
         host = authority[1..close].clone()
-        if close + 1 != authority.len() && port_at != close + 1 { fail BadUrl { why: "Failed to parse: $full" } }
+        if close + 1 != authority.len() && port_at != close + 1 { fail BadUrl { why: "InvalidURL: Failed to parse: $full" } }
         if port_at <= close { port_at = authority.len() }
-        if (std.sys.IpAddr.parse(host) ?? fail BadUrl { why: "Failed to parse: $full" }) is .V4(_) { fail BadUrl { why: "Failed to parse: $full" } }
+        if (std.sys.IpAddr.parse(host) ?? fail BadUrl { why: "InvalidURL: Failed to parse: $full" }) is .V4(_) { fail BadUrl { why: "InvalidURL: Failed to parse: $full" } }
     } else {
         host = authority[..port_at].clone()
-        if host.len() == 0 { fail BadUrl { why: "Invalid URL '$full': No host supplied" } }
-        host = std.url.domain_to_ascii(host) ?? fail BadUrl { why: "Invalid URL '$full': the host name is not valid" }
-        for i in 0..host.len() { if !is_unreserved(host.byte(i)) { fail BadUrl { why: "Invalid URL '$full': the host name is not valid" } } }
+        if authority.len() == 0 || (host.len() == 0 && is_port(authority[port_at + 1..].clone())) { fail BadUrl { why: "InvalidURL: Invalid URL '$full': No host supplied" } }
+        host = check_host(host, authority)?
     }
     if port_at + 1 < authority.len() {
-        port = std.num.parse_u64(authority[port_at + 1..].clone()) ?? 0
-        if port == 0 || port > 65535 { fail BadUrl { why: "Failed to parse: $full" } }
+        let typed = authority[port_at + 1..].clone()
+        if !is_port(typed) { fail BadUrl { why: "InvalidURL: Failed to parse: ${httpie.args.repr(authority)} is not a valid host or port" } }
+        let n = std.num.parse_u64(typed) ?? 0
+        if n > 65535 { fail BadUrl { why: "InvalidURL: Failed to parse: $full" } }
+        // As in the original, port 0 counts as none.
+        if n > 0 { port = n }
     }
     let question = rest.find("?") ?? rest.len()
     let path = escape(rest[end..question].clone(), false)

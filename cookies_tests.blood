@@ -1,0 +1,28 @@
+namespace httpie.cookies
+
+const NOW: f64 = 1000000.0
+
+fn at(text: str) -> httpie.url.Url { httpie.url.parse(text, "", false) ?? httpie.url.Url { https: false, host: "", port: 0, target: "" } }
+
+fn sent(from: str, headers: Vec<str>, to: str) -> str {
+    let j = Jar {}
+    for h in headers { j.take(h, at(from), NOW) }
+    j.header(at(to), NOW) ?? "none"
+}
+
+test "cookies go back only where they belong" {
+    assert sent("http://x.test/", ["a=1", "b=2; Path=/"], "http://x.test/y") == "a=1; b=2"
+    assert sent("http://x.test/", ["a=1"], "http://y.test/") == "none"
+    assert sent("http://x.test/", ["a=1"], "http://evilx.test/") == "none"
+    assert sent("http://x.test/", ["a=1; Domain=y.test"], "http://y.test/") == "none"
+    assert sent("http://www.x.test/", ["a=1; Domain=x.test"], "http://api.x.test/") == "a=1"
+    assert sent("http://x.test/", ["a=1; Path=/deep"], "http://x.test/other") == "none"
+    assert sent("https://x.test/", ["a=1; Secure"], "http://x.test/") == "none"
+    assert sent("https://x.test/", ["a=1; Secure"], "https://x.test/") == "a=1"
+}
+
+test "cookies end" {
+    assert sent("http://x.test/", ["a=1", "a=; Max-Age=0"], "http://x.test/") == "none"
+    assert sent("http://x.test/", ["a=1; Expires=Thu, 01 Jan 1970 00:00:01 GMT"], "http://x.test/") == "none"
+    assert (date("Fri, 25 Dec 2026 12:00:00 GMT") ?? 0) == 1798200000
+}

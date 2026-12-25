@@ -1,0 +1,332 @@
+/// Cookies, with the rules of Python's cookie jar as HTTPie sets it up.
+namespace httpie.cookies
+
+pub struct Cookie {
+    pub name: str
+    pub value: Option<str>
+    /// Empty matches every host.
+    pub domain: str = ""
+    pub path: str = "/"
+    /// Seconds since 1970 as JSON text, or nothing.
+    pub expires: Option<str> = .None
+    pub secure: bool = false
+    /// The file says that there is no domain on purpose.
+    pub unbound: bool = false
+}
+
+pub struct Jar { pub all: Vec<Cookie> = [] }
+
+fn seconds(text: Option<str>) -> Option<f64> {
+    if text is .Some(t) { let n: Option<f64> = try std.num.parse_f64(t); return n }
+    .None
+}
+
+fn Cookie.is_over(c: Cookie, now: f64) -> bool { if seconds(c.expires) is .Some(e) { e <= now } else { false } }
+
+pub fn now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1000000000.0 }
+
+/// Replaces the cookie with the same domain, path and name.
+pub fn Jar.set(mut j: Jar, c: Cookie) {
+    let new = c.clone()
+    if new.value is .Some(v) && v.len() > 0 && v.starts_with("\"") && v.ends_with("\"") {
+        new.value = .Some(std.text.replace(v, "\\\"", ""))
+    }
+    let at = j.all.len()
+    for i in 0..j.all.len() {
+        if j.all[i].name == c.name && j.all[i].path == c.path && j.all[i].domain == c.domain { at = i; break }
+    }
+    if at < j.all.len() { j.all[at] = new } else { j.all.push(new) }
+}
+
+fn Jar.keep(mut j: Jar, drop: [bool]) {
+    let out: Vec<Cookie> = []
+    for i in 0..j.all.len() { if !drop[i] { out.push(j.all[i].clone()) } }
+    j.all = out
+}
+
+pub fn Jar.clear_expired(mut j: Jar, now: f64) {
+    let drop: Vec<bool> = []
+    for c in j.all { drop.push(c.is_over(now)) }
+    j.keep(drop)
+}
+
+pub fn Jar.remove(mut j: Jar, name: str, path: str) {
+    let drop: Vec<bool> = []
+    for c in j.all { drop.push(c.name == name && c.path == path) }
+    j.keep(drop)
+}
+
+/// The cookies grouped as Python's jar holds them: by domain, then by path.
+pub fn Jar.sorted(j: Jar) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    let used: Vec<bool> = []
+    for _ in j.all { used.push(false) }
+    for i in 0..j.all.len() {
+        if used[i] { continue }
+        for k in i..j.all.len() {
+            if used[k] || j.all[k].domain != j.all[i].domain { continue }
+            for m in k..j.all.len() {
+                if used[m] || j.all[m].domain != j.all[i].domain || j.all[m].path != j.all[k].path { continue }
+                used[m] = true
+                out.push(j.all[m].clone())
+            }
+        }
+    }
+    out
+}
+
+fn full_host(host: str) -> str {
+    let h = std.text.lower(host)
+    if h.contains(".") || h.contains(":") { h } else { "$h.local" }
+}
+
+fn is_local(host: str) -> bool {
+    let h = std.text.lower(host)
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+fn path_fits(asked: str, path: str) -> bool {
+    if asked == path { return true }
+    if !asked.starts_with(path) { return false }
+    path.ends_with("/") || (asked.len() > path.len() && asked.byte(path.len()) == '/')
+}
+
+/// The `Cookie` header for a request, if any cookie belongs to it.
+pub fn Jar.header(j: Jar, url: httpie.url.Url, now: f64) -> Option<str> {
+    let host = ".${full_host(url.host)}"
+    let plain = ".${std.text.lower(url.host)}"
+    let picked: Vec<Cookie> = []
+    for c in j.sorted() {
+        let domain = if c.domain.len() == 0 || c.domain.starts_with(".") { c.domain.clone() } else { ".${c.domain}" }
+        if !host.ends_with(domain) && !plain.ends_with(domain) { continue }
+        if !path_fits(url.path(), c.path) { continue }
+        if c.secure && !url.https && !is_local(url.host) { continue }
+        if c.is_over(now) { continue }
+        // Longer paths first; equal ones keep their order.
+        let at = picked.len()
+        while at > 0 && picked[at - 1].path.len() < c.path.len() { at -= 1 }
+        let _ = try picked.insert(at, c.clone())
+    }
+    if picked.len() == 0 { return .None }
+    let out = ""
+    for c in picked {
+        if out.len() > 0 { out.push("; ") }
+        out.push(c.name)
+        if c.value is .Some(v) { out.push("="); out.push(v) }
+    }
+    .Some(out)
+}
+
+fn unquoted(s: str) -> str {
+    let from: u64 = if s.starts_with("\"") { 1 } else { 0 }
+    let end = if s.len() > from && s.ends_with("\"") { s.len() - 1 } else { s.len() }
+    s[from..end].clone()
+}
+
+/// One cookie of a `Set-Cookie` header: the name, the value and the attributes, those known in lower case.
+struct Parts { name: str, value: Option<str>, attrs: Vec<(str, Option<str>)> }
+
+fn split(header: str) -> Option<Parts> {
+    let out = Parts { name: "", value: .None, attrs: [] }
+    let at: u64 = 0
+    for piece in header.clone().split(";") {
+        let p = std.text.trim(piece.clone())
+        let eq = p.find("=") ?? p.len()
+        let key = std.text.trim(p[..eq].clone())
+        let val: Option<str> = if eq < p.len() { .Some(std.text.trim(p[eq + 1..].clone())) } else { .None }
+        at += 1
+        if key.len() == 0 { if at == 1 { return .None }; continue }
+        if at == 1 { out.name = key; out.value = val; continue }
+        let low = std.text.lower(key)
+        let known = low == "expires" || low == "domain" || low == "path" || low == "secure" || low == "version" || low == "port" || low == "max-age"
+        out.attrs.push((if known { low } else { key }, val))
+    }
+    if at == 0 { .None } else { .Some(out) }
+}
+
+/// Takes one `Set-Cookie` header that `url` sent.
+pub fn Jar.take(mut j: Jar, header: str, url: httpie.url.Url, now: f64) {
+    let p = split(header) ?? return
+    let c = Cookie { name: p.name.clone(), value: p.value.clone(), path: "" }
+    let domain: Option<str> = .None
+    let aged = false
+    for a in p.attrs {
+        match a.0 {
+            "secure" => c.secure = true,
+            "domain" => {
+                let v = a.1 ?? return
+                if v.len() > 0 && domain is .None { domain = .Some(std.text.lower(v)) }
+            },
+            "path" => { let v = a.1 ?? return; if c.path.len() == 0 { c.path = v.clone() } },
+            "max-age" => {
+                let v = a.1 ?? return
+                let n: i64 = std.num.parse_i64(v) ?? return
+                if !aged { c.expires = .Some("${now.to_i64() + n}") }
+                aged = true
+            },
+            "expires" => {
+                if !aged && a.1 is .Some(v) && c.expires is .None {
+                    if date(unquoted(v)) is .Some(t) { c.expires = .Some("$t") }
+                }
+            },
+            _ => {},
+        }
+    }
+    if c.path.len() == 0 {
+        let path = url.path()
+        c.path = path[..path.rfind("/") ?? 0].clone()
+        if c.path.len() == 0 { c.path = "/" }
+    }
+    let host = full_host(url.host)
+    if domain is .Some(d) {
+        c.domain = if d.starts_with(".") { d.clone() } else { ".$d" }
+        let bare = c.domain[1..].clone()
+        if !bare.contains(".") && !host.ends_with(".local") { return }
+        if !".$host".ends_with(c.domain) { return }
+    } else { c.domain = host }
+    if c.is_over(now) { j.keep(j.same_place(c)); return }
+    j.set(c)
+}
+
+fn Jar.same_place(j: Jar, c: Cookie) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for e in j.all { out.push(e.name == c.name && e.path == c.path && e.domain == c.domain) }
+    out
+}
+
+/// Splits several cookies in one header at the commas that start a new one.
+pub fn split_header(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if header.len() == 0 { return out }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < header.len() {
+        if header.byte(at) == ',' {
+            let k = at + 1
+            while k < header.len() && (header.byte(k) == ' ' || header.byte(k) == '\t') { k += 1 }
+            let start = k
+            while k < header.len() && header.byte(k) != '=' && header.byte(k) != ' ' && header.byte(k) != ';' { k += 1 }
+            if start > at + 1 && k > start && k < header.len() && header.byte(k) == '=' {
+                out.push(header[from..at].clone())
+                from = start
+                at = start
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(header[from..].clone())
+    out
+}
+
+/// The name and path of every cookie in the header that is already over.
+pub fn expired(header: str, now: f64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in split_header(header) {
+        let p = split(one) ?? continue
+        let path = "/"
+        let expires: Option<f64> = .None
+        let dated = false
+        let age: Option<f64> = .None
+        for a in p.attrs {
+            if a.0 == "path" { path = a.1.clone() ?? "" }
+            if a.0 == "expires" { dated = true; if a.1 is .Some(v) && date(unquoted(v)) is .Some(t) { expires = .Some(t.to_f64()) } }
+            if a.0 == "max-age" && a.1 is .Some(v) && v.len() > 0 {
+                let digits = true
+                for i in 0..v.len() { if v.byte(i) < '0' || v.byte(i) > '9' { digits = false } }
+                if digits { let n: Option<f64> = try std.num.parse_f64(v); age = n }
+            }
+        }
+        if !dated && age is .Some(n) { expires = .Some(now + n) }
+        if expires is .Some(e) && e <= now { out.push((p.name.clone(), path)) }
+    }
+    out
+}
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// A date in one of the forms servers use, as seconds since 1970.
+pub fn date(text: str) -> Option<i64> {
+    let words: Vec<str> = []
+    let word = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == ',' || b == '-' || b == '\t' {
+            if word.len() > 0 { words.push(word); word = "" }
+        } else if b < 128 { word.push_byte(b) } else { return .None }
+    }
+    if word.len() > 0 { words.push(word) }
+    let day: Option<i64> = .None
+    let month: Option<i64> = .None
+    let year: Option<i64> = .None
+    let clock: Option<i64> = .None
+    let offset: i64 = 0
+    for w in words {
+        if w.contains(":") {
+            let parts: Vec<i64> = []
+            for p in w.clone().split(":") { parts.push(std.num.parse_i64(p.clone()) ?? return .None) }
+            if parts.len() < 2 || parts.len() > 3 { return .None }
+            let s: i64 = if parts.len() == 3 { parts[2] } else { 0 }
+            if parts[0] > 23 || parts[1] > 59 || s > 61 { return .None }
+            clock = .Some(parts[0] * 3600 + parts[1] * 60 + s)
+            continue
+        }
+        let number: Option<i64> = try std.num.parse_i64(w)
+        if number is .Some(n) {
+            if day is .None { day = .Some(n) } else if year is .None { year = .Some(n) } else {
+                let size = if n < 0 { 0 - n } else { n }
+                offset = (size / 100 * 3600 + size % 100 * 60) * (if w.starts_with("-") { -1 } else { 1 })
+            }
+            continue
+        }
+        if month is .None && w.len() >= 3 {
+            let low = std.text.lower(w[..3].clone())
+            if httpie.url.first(MONTHS, low) is .Some(at) && at % 3 == 0 { month = .Some((at / 3 + 1).to_i64()) }
+        }
+    }
+    let y = year ?? return .None
+    let d = day ?? return .None
+    let m = month ?? return .None
+    if d > 31 && y <= 31 { let t = d; d = y; y = t }
+    if y < 100 { y += if y < 76 { 2000 } else { 1900 } }
+    if d < 1 || d > 31 || y < 1601 || y > 9999 { return .None }
+    // Days since 1970 in the Gregorian calendar.
+    let a = if m <= 2 { y - 1 } else { y }
+    let era = a / 400
+    let yoe = a - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    .Some(days * 86400 + (clock ?? 0) - offset)
+}
+
+/// The cookies in a `Cookie` header the user typed. They are kept for every host.
+pub fn typed(header: str, now: f64) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for piece in header.clone().split(";") {
+        let p = std.text.trim(piece.clone())
+        if p.len() == 0 { continue }
+        let eq = p.find("=") ?? p.len()
+        let key = std.text.trim(p[..eq].clone())
+        let low = std.text.lower(key)
+        let val = if eq < p.len() { std.text.trim(p[eq + 1..].clone()) } else { "" }
+        for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) == '"' || key.byte(i) >= 127 { return [] } }
+        let known = low == "expires" || low == "path" || low == "comment" || low == "domain" || low == "max-age" || low == "secure" || low == "httponly" || low == "version" || low == "samesite"
+        if known {
+            if out.len() == 0 { return [] }
+            let last = out.len() - 1
+            let v = unquoted(val)
+            match low {
+                "path" => if v.len() > 0 { out[last].path = v },
+                "domain" => out[last].domain = v,
+                "secure" => out[last].secure = true,
+                "max-age" => if httpie.args.int(v) is .Some(n) { out[last].expires = .Some("${now.to_i64() + n}") },
+                "expires" => if date(v) is .Some(t) { out[last].expires = .Some("$t") },
+                _ => {},
+            }
+            continue
+        }
+        if eq == p.len() { return [] }
+        out.push(Cookie { name: key, value: .Some(if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") { val[1..val.len() - 1].clone() } else { val }) })
+    }
+    out
+}

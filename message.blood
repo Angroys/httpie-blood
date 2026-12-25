@@ -1,0 +1,232 @@
+/// Prints requests and replies: headers, bodies and metadata, raw or formatted.
+namespace httpie.message
+
+const NOTICE: str = "\n+-----------------------------------------+\n| NOTE: binary data not shown in terminal |\n+-----------------------------------------+"
+
+/// How everything is printed, taken from the options once.
+pub struct Printer {
+    pub out: httpie.out.Out
+    tty: bool
+    format: bool
+    colors: bool
+    style: httpie.args.Format
+    look: httpie.color.Look
+    /// `--json`: treat every body as JSON.
+    as_json: bool
+    stream: bool
+    mime: Option<str>
+    charset: Option<str>
+}
+
+pub fn Printer.of(j: httpie.job.Job) -> Printer {
+    let look = httpie.color.Look.of(j.args.style, if j.colors { j.term.colors } else { 0 })
+    Printer {
+        out: httpie.out.to(j.out)
+        tty: j.term.stdout_tty
+        format: j.format
+        colors: j.colors && j.term.colors != 0
+        style: j.style.clone()
+        look
+        as_json: j.is_json()
+        stream: j.args.stream
+        mime: j.args.response_mime.clone()
+        charset: j.args.response_charset.clone()
+    }
+}
+
+/// Plain copying: nothing is decoded.
+pub fn Printer.is_raw(p: Printer) -> bool { !p.tty && !p.format && !p.colors }
+
+/// What is known about the body of one message.
+pub struct View {
+    pub mime: str
+    /// The charset of the body; empty to guess.
+    pub charset: str
+    /// The charset the message names, which output that is no terminal keeps.
+    named: str
+    guesses: Vec<str> = []
+    pub is_stream: bool = false
+    pub started: bool = false
+    /// The body has been given up because it is binary.
+    pub hidden: bool = false
+}
+
+pub fn Printer.view(p: Printer, fields: Vec<httpie.fields.Field>, is_reply: bool) -> View {
+    let (mime, _) = httpie.fields.content_type(httpie.fields.get(fields, "Content-Type") ?? "")
+    let named = httpie.fields.charset(fields)
+    let v = View { mime, charset: named.clone(), named, is_stream: p.stream }
+    if is_reply {
+        if v.mime == "text/event-stream" { v.is_stream = true }
+        if p.mime is .Some(m) { v.mime = m.clone() }
+        if p.charset is .Some(c) { v.charset = c.clone() }
+    }
+    v
+}
+
+fn Printer.aim(mut p: Printer, v: View) {
+    p.out.plain()
+    if p.tty || v.named.len() == 0 { return }
+    if httpie.charset.find(v.named) is .Some(c) { p.out.encode_as(c) }
+}
+
+/// Sorts header lines by name; the first line stays.
+fn sorted(head: str) -> str {
+    let lines: Vec<str> = []
+    for l in head.split("\r\n") { lines.push(l.clone()) }
+    if lines.len() == 0 { return "" }
+    let first = lines[0].clone()
+    let keys: Vec<(str, u64)> = []
+    for i in 1..lines.len() { keys.push((lines[i][..lines[i].find(":") ?? lines[i].len()].clone(), i)) }
+    // Insertion keeps equal names in order; there are few headers.
+    for i in 1..keys.len() {
+        let k = i
+        while k > 0 && keys[k - 1].0 > keys[k].0 {
+            let t = keys[k].clone()
+            keys[k] = keys[k - 1].clone()
+            keys[k - 1] = t
+            k -= 1
+        }
+    }
+    for k in keys { first.push("\r\n"); first.push(lines[k.1]) }
+    first
+}
+
+pub fn Printer.head(mut p: Printer, text: str, v: View) needs { std.sys.Fs } {
+    if p.is_raw() || (!p.format && !p.colors) { p.out.bytes(text); p.out.bytes("\r\n\r\n"); return }
+    p.aim(v)
+    let t = if p.format && p.style.sort_headers { sorted(text) } else { text.clone() }
+    if p.colors { p.out.text(p.look.headers(t).view_of()) } else { p.out.text(t) }
+    p.out.plain()
+    p.out.bytes("\r\n\r\n")
+}
+
+pub fn Printer.meta(mut p: Printer, seconds: f64, after_body: bool) needs { std.sys.Fs } {
+    if after_body { p.out.bytes("\n\n") }
+    let rounded = httpie.args.float((seconds * 10000000000.0).round() / 10000000000.0)
+    let text = "Elapsed time: ${rounded}s"
+    if p.colors { p.out.bytes(p.look.meta(text, seconds).view_of()) } else { p.out.bytes(text) }
+    p.out.bytes("\n\n")
+}
+
+fn has_zero(b: [u8]) -> bool { std.bytes.find_byte(b, 0, b.len(), 0) < b.len() }
+
+/// The body as UTF-8.
+fn View.decode(mut v: View, raw: [u8]) -> std.bytes.Bytes {
+    let c = httpie.charset.utf8()
+    if v.charset.len() > 0 { c = httpie.charset.find(v.charset) ?? httpie.charset.utf8() } else {
+        if raw.len() > 32 { c = httpie.charset.guess(raw) }
+        v.guesses.push(c.name.clone())
+        let n = v.guesses.len()
+        if n >= 3 && v.guesses[n - 1] == v.guesses[n - 2] { v.charset = v.guesses[n - 1].clone() }
+    }
+    if c.is_utf8() && std.bytes.is_valid_utf8(raw) {
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        out.push_bytes(raw)
+        return out
+    }
+    c.decode(raw)
+}
+
+fn is_mime(m: str) -> bool {
+    let at = m.find("/") ?? return false
+    at > 0 && at + 1 < m.len() && httpie.url.first(m[at + 1..].clone(), "/") is .None
+}
+
+/// Text before the JSON of replies that protect themselves with a prefix, such as `)]}',`.
+fn prefix(b: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < b.len() && b[at] != '{' && b[at] != '[' && b[at] != '"' { at += 1 }
+    if at == b.len() { 0 } else { at }
+}
+
+/// Formats and paints a whole body, or one line of a stream.
+pub fn Printer.pretty(mut p: Printer, mut v: View, raw: [u8]) needs { std.sys.Fs } {
+    let text = v.decode(raw)
+    p.aim(v)
+    p.pretty_text(v.mime, move text)
+    p.out.plain()
+}
+
+fn Printer.pretty_text(mut p: Printer, mime: str, move text: std.bytes.Bytes) needs { std.sys.Fs } {
+    if !is_mime(mime) { p.out.text(text.view_of()); return }
+    let may_be_json = p.as_json || mime.contains("json") || mime.contains("javascript") || mime.contains("text")
+    if p.format && p.style.json && may_be_json {
+        let skip = prefix(text.view_of())
+        let nodes: Option<Vec<httpie.json.Node>> = try httpie.json.parse(text.view_of()[skip..])
+        if nodes is .None && skip > 0 { skip = 0; let whole: Option<Vec<httpie.json.Node>> = try httpie.json.parse(text.view_of()); nodes = whole }
+        if nodes is .Some(all) {
+            let lexer: Option<httpie.color.Lexer> = if p.colors { httpie.color.lexer_for(mime, p.as_json) } else { .None }
+            if skip == 0 && (!p.colors || lexer is .Some(l) && l.is_json() || lexer is .None) {
+                let to = if p.colors && lexer is .Some(_) { p.look.body() } else { httpie.paint.Painter.plain() }
+                httpie.json.print(mut p.out, mut to, text.view_of(), all, p.style.json_indent, p.style.sort_keys)
+                if lexer is .Some(_) { to.token(httpie.styles.T_TEXT_WHITESPACE, "\n") }
+                p.out.drain(mut to.out, true)
+                return
+            }
+            // Another lexer, or a prefix: the formatted text is painted as a whole.
+            let made = p.json_text(text.view_of()[skip..], all)
+            let full = std.bytes.Bytes.new()
+            full.push_bytes(text.view_of()[..skip])
+            full.push_bytes(made.view_of())
+            text = full
+        }
+    }
+    if p.format && p.style.xml && mime.contains("xml") {
+        if httpie.xml.format(std.text.from_utf8_lossy(text.view_of()), p.style.xml_indent) is .Some(done) {
+            text = std.bytes.Bytes.from_vec(std.bytes.of_str(done))
+        }
+    }
+    if p.colors {
+        let valid = p.as_json && (try httpie.json.parse(text.view_of())) is .Ok(_)
+        if httpie.color.lexer_for(mime, valid) is .Some(l) {
+            let to = p.look.body()
+            l.paint(text.view_of(), mut to)
+            p.out.text(to.out.view_of())
+            return
+        }
+    }
+    p.out.text(text.view_of())
+}
+
+/// The formatted JSON as text.
+fn Printer.json_text(p: Printer, src: [u8], nodes: Vec<httpie.json.Node>) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let to = httpie.paint.Painter.plain()
+    let nowhere = httpie.out.to(-1)
+    nowhere.hold()
+    httpie.json.print(mut nowhere, mut to, src, nodes, p.style.json_indent, p.style.sort_keys)
+    nowhere.drain(mut to.out, true)
+    nowhere.held()
+}
+
+/// Whether the body has to be there as a whole before any of it can be printed.
+pub fn Printer.needs_all(p: Printer, v: View) -> bool { (p.format || p.colors) && !v.is_stream }
+
+/// Prints one line without its end, then `end`. False if the body is binary, which ends it.
+pub fn Printer.line(mut p: Printer, mut v: View, raw: [u8], end: str, after_head: bool) -> bool needs { std.sys.Fs } {
+    if has_zero(raw) { p.hide(mut v, after_head); return false }
+    if p.format || p.colors { p.pretty(mut v, raw) } else {
+        let text = v.decode(raw)
+        p.aim(v)
+        p.out.text(text.view_of())
+        p.out.plain()
+    }
+    p.out.bytes(end)
+    v.started = true
+    true
+}
+
+pub fn Printer.hide(mut p: Printer, mut v: View, after_head: bool) needs { std.sys.Fs } {
+    if after_head { p.out.bytes("\n") }
+    p.out.bytes(NOTICE)
+    v.hidden = true
+}
+
+/// A body that is in memory as a whole.
+pub fn Printer.whole(mut p: Printer, mut v: View, raw: [u8], after_head: bool) needs { std.sys.Fs } {
+    if p.is_raw() { p.out.bytes(raw); return }
+    if raw.len() == 0 { return }
+    if has_zero(raw) { p.hide(mut v, after_head); return }
+    if p.format || p.colors { p.pretty(mut v, raw) } else { let _ = p.line(mut v, raw, "", after_head) }
+}
+
+pub fn Printer.gap(mut p: Printer) needs { std.sys.Fs } { p.out.bytes("\n\n") }

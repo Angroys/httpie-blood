@@ -1,0 +1,117 @@
+/// Which proxy a request goes through.
+namespace httpie.proxy
+
+pub struct Proxy {
+    /// `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h`.
+    pub kind: str
+    pub host: str
+    pub port: u64
+    pub user: str = ""
+    pub password: str = ""
+}
+
+pub fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '%' && at + 2 < s.len() && std.enc.hex_nibble(s.byte(at + 1)) is .Some(h) && std.enc.hex_nibble(s.byte(at + 2)) is .Some(l) {
+            out.push_byte(h * 16 + l)
+            at += 3
+            continue
+        }
+        out.push_byte(s.byte(at))
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Nothing if the text is not a proxy address.
+pub fn parse(text: str) -> Option<Proxy> {
+    let full = if text.contains("://") { text.clone() } else { "http://$text" }
+    let at = full.find("://") ?? return .None
+    let kind = std.text.lower(full[..at].clone())
+    if kind != "http" && kind != "https" && !kind.starts_with("socks") { return .None }
+    let a = httpie.job.authority(full)
+    let p = Proxy { kind: kind.clone(), host: "", port: if kind == "http" { 80 } else if kind == "https" { 443 } else { 1080 } }
+    if httpie.url.last(a, "@") is .Some(i) {
+        let who = a[..i].clone()
+        let c = who.find(":") ?? who.len()
+        p.user = unescape(who[..c].clone())
+        if c < who.len() { p.password = unescape(who[c + 1..].clone()) }
+        a = a[i + 1..].clone()
+    }
+    let from: u64 = if a.starts_with("[") { a.find("]") ?? return .None } else { 0 }
+    if httpie.url.last(a, ":") is .Some(c) && c >= from {
+        if c + 1 < a.len() { p.port = std.num.parse_u64(a[c + 1..].clone()) ?? return .None }
+        a = a[..c].clone()
+    }
+    p.host = std.text.trim_matches(a, "[]")
+    if p.host.len() == 0 { return .None }
+    .Some(p)
+}
+
+fn env(name: str) -> str needs { std.sys.Env } {
+    let low = std.sys.Env.var(name) ?? ""
+    if low.len() > 0 { return low }
+    std.sys.Env.var(std.text.upper(name)) ?? ""
+}
+
+fn ipv4(s: str) -> Option<u64> {
+    let n: u64 = 0
+    let count: u64 = 0
+    for p in s.clone().split(".") {
+        let part: u64 = std.num.parse_u64(p.clone()) ?? return .None
+        if part > 255 { return .None }
+        n = n * 256 + part
+        count += 1
+    }
+    if count == 4 { .Some(n) } else { .None }
+}
+
+fn in_network(ip: u64, net: str) -> bool {
+    let slash = net.find("/") ?? return false
+    let base = ipv4(net[..slash].clone()) ?? return false
+    let bits: u64 = std.num.parse_u64(net[slash + 1..].clone()) ?? return false
+    if bits < 1 || bits > 32 { return false }
+    ip >> (32 - bits) == base >> (32 - bits)
+}
+
+/// Whether `no_proxy` covers the host.
+fn is_direct(url: httpie.url.Url, given: Option<str>) -> bool needs { std.sys.Env } {
+    let list = std.text.replace(given ?? env("no_proxy"), " ", "")
+    if list.len() == 0 { return false }
+    if list == "*" { return true }
+    let host = std.text.lower(url.host)
+    let ip = ipv4(host)
+    let with_port = "$host:${url.port}"
+    for one in list.split(",") {
+        let o = one.clone()
+        if o.len() == 0 { continue }
+        if ip is .Some(n) { if in_network(n, o) || host == o { return true }; continue }
+        while o.starts_with(".") { o = o[1..].clone() }
+        if host == o || with_port == o || host.ends_with(".$o") || with_port.ends_with(".$o") { return true }
+    }
+    false
+}
+
+/// The address of the proxy for `url`: from `--proxy`, else from the environment.
+pub fn pick(url: httpie.url.Url, given: Vec<(str, str)>) -> Option<str> needs { std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    let none: Option<str> = .None
+    for g in given { all.push(g.clone()); if g.0 == "no_proxy" { none = .Some(g.1.clone()) } }
+    let scheme = url.scheme()
+    let has = false
+    for a in all { if a.0 == scheme { has = true } }
+    if !has && !is_direct(url, none) {
+        let e = env("${scheme}_proxy")
+        if e.len() == 0 { e = env("all_proxy") }
+        if e.len() > 0 { all.push((scheme.clone(), e)) }
+    }
+    for key in ["$scheme://${url.host}", scheme.clone(), "all://${url.host}", "all"] {
+        for i in 0..all.len() {
+            let k = all.len() - 1 - i
+            if all[k].0 == key { return if all[k].1.len() > 0 { .Some(all[k].1.clone()) } else { .None } }
+        }
+    }
+    .None
+}

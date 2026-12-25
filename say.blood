@@ -1,0 +1,295 @@
+/// Messages for people: usage errors, warnings and errors, laid out as HTTPie's console library lays them out.
+namespace httpie.say
+
+pub const VERSION: str = "3.2.4"
+
+/// What is known about the terminal and the program's name.
+pub struct Term {
+    pub program: str = "http"
+    pub stdin_tty: bool = false
+    pub stdout_tty: bool = false
+    pub stderr_tty: bool = false
+    /// As the terminal's description says; 256 if there is none.
+    pub colors: i64 = 256
+    pub width: u64 = 80
+    pub quiet: u64 = 0
+}
+
+/// Python's error number for a failed file operation.
+pub fn errno(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .NotEmpty => 66,
+        .TimedOut => 60,
+        .BrokenPipe => 32,
+        .UnexpectedEof => 5,
+        .WouldBlock => 35,
+        .Other { code } => code,
+    }
+}
+
+fn le16(b: [u8], at: u64) -> u64 { if at + 1 < b.len() { b[at].to_u64() + b[at + 1].to_u64() * 256 } else { 0 } }
+
+/// The number of colours in a compiled terminal description.
+pub fn colors_in(b: [u8]) -> Option<i64> {
+    let magic = le16(b, 0)
+    let wide = magic == 0o1036
+    if (magic != 0o432 && !wide) || b.len() < 12 { return .None }
+    let names = le16(b, 2)
+    let bools = le16(b, 4)
+    let numbers = le16(b, 6)
+    // `max_colors` is the 14th number.
+    if numbers < 14 { return .Some(-1) }
+    let at = 12 + names + bools
+    if at % 2 == 1 { at += 1 }
+    at += 13 * (if wide { 4 } else { 2 })
+    let low = le16(b, at)
+    if wide {
+        let high = le16(b, at + 2)
+        return .Some(if high >= 0x8000 { -1 } else { (low + high * 65536).to_i64() })
+    }
+    .Some(if low >= 0x8000 { -1 } else { low.to_i64() })
+}
+
+fn read_colors() -> i64 needs { std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var("TERM") ?? ""
+    if name.len() == 0 || httpie.url.first(name, "/") is .Some(_) { return 256 }
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("TERMINFO") is .Some(d) { dirs.push(d.clone()) }
+    if std.sys.Env.var("HOME") is .Some(h) { dirs.push("$h/.terminfo") }
+    if std.sys.Env.var("TERMINFO_DIRS") is .Some(list) { for d in list.split(":") { if d.len() > 0 { dirs.push(d.clone()) } } }
+    dirs.push("/usr/share/terminfo")
+    dirs.push("/etc/terminfo")
+    dirs.push("/lib/terminfo")
+    let b = name.byte(0)
+    let hex = ""
+    hex.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+    hex.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    for d in dirs {
+        for sub in [name[..1].clone(), hex.clone()] {
+            let data = std.sys.Fs.read("$d/$sub/$name") ?? continue
+            if colors_in(data) is .Some(n) { return n }
+        }
+    }
+    256
+}
+
+fn read_width() -> u64 needs { std.sys.Env, std.sys.Tty } {
+    let typed = std.num.parse_u64(std.sys.Env.var("COLUMNS") ?? "") ?? 0
+    if typed > 0 { return typed }
+    for raw in [0i32, 1, 2] {
+        let fd = std.os.from_raw(raw)
+        let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+        let _ = std.os.into_raw(move fd)
+        if size is .Some(s) && s.cols > 0 { return s.cols.to_u64() }
+    }
+    80
+}
+
+pub fn Term.read(program: str) -> Term needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+    Term {
+        program: program.clone()
+        stdin_tty: std.sys.Stdio.is_tty(0)
+        stdout_tty: std.sys.Stdio.is_tty(1)
+        stderr_tty: std.sys.Stdio.is_tty(2)
+        colors: read_colors()
+        width: read_width()
+    }
+}
+
+pub fn err(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes_no_sigpipe(text) ?? {} }
+
+/// Text with a style for every character. Styles are places in `CODES`.
+struct Rich { chars: Vec<u32> = [], marks: Vec<u8> = [] }
+
+/// Two runs with different numbers stay apart even if their codes are the same.
+const CODES: [str; 17] = ["", "1", "1", "1;31", "1", "1;93", "1", "1;90", "1", "1;37", "32", "4;94", "1;36", "33", "35", "1;95", "39"]
+
+fn Rich.add(mut r: Rich, text: str, mark: u8) {
+    for c in text.chars() {
+        let u: u32 = c
+        r.chars.push(u)
+        r.marks.push(mark)
+    }
+}
+
+fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' }
+
+/// Breaks at words and writes the result, with codes if `color`. A word longer than the line is cut.
+fn Rich.show(r: Rich, width: u64, color: bool) -> str {
+    let breaks: Vec<u64> = []
+    let used: u64 = 0
+    let at: u64 = 0
+    let n = r.chars.len()
+    while at < n {
+        if r.chars[at] == '\n' { at += 1; used = 0; continue }
+        let from = at
+        while at < n && is_blank(r.chars[at]) { at += 1 }
+        while at < n && !is_blank(r.chars[at]) && r.chars[at] != '\n' { at += 1 }
+        let solid = at - from
+        while at < n && is_blank(r.chars[at]) { at += 1 }
+        if used > 0 && used + solid > width { breaks.push(from); used = 0 }
+        if solid > width {
+            while from + solid - used > width && at - from > width {
+                from += width
+                solid -= width
+                breaks.push(from)
+            }
+        }
+        used += at - from
+    }
+    breaks.push(n)
+    let out = ""
+    let from: u64 = 0
+    let next: u64 = 0
+    while from < n || next == 0 {
+        let end = from
+        while end < breaks[next] && r.chars[end] != '\n' { end += 1 }
+        let stop = end
+        while stop > from + width && is_blank(r.chars[stop - 1]) { stop -= 1 }
+        let i = from
+        while i < stop {
+            let mark = r.marks[i]
+            let k = i
+            while k < stop && r.marks[k] == mark { k += 1 }
+            let on = color && mark > 0
+            if on { out.push("\u{1b}[${CODES[mark.to_u64()]}m") }
+            for c in i..k { out.push_scalar(r.chars[c]) }
+            if on { out.push("\u{1b}[0m") }
+            i = k
+        }
+        if end >= n { break }
+        out.push("\n")
+        if end < breaks[next] { end += 1 } else { next += 1 }
+        from = end
+    }
+    out
+}
+
+/// Plain text broken at words.
+pub fn wrap(text: str, width: u64) -> str {
+    let r = Rich {}
+    r.add(text, 0)
+    r.show(width, false)
+}
+
+/// Drops what the console library reads as markup, such as `[bold]`.
+fn unmark(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '[' && at + 1 < s.len() {
+            let b = s.byte(at + 1)
+            let end = at + 1
+            while end < s.len() && s.byte(end) != ']' && s.byte(end) != '[' { end += 1 }
+            if ((b >= 'a' && b <= 'z') || b == '#' || b == '/' || b == '@') && end < s.len() && s.byte(end) == ']' {
+                at = end + 1
+                continue
+            }
+        }
+        out.push_byte(s.byte(at))
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+fn is_word(c: u32) -> bool { c == '_' || (c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z') }
+
+/// Marks numbers, `name=value`, quoted strings, brackets and addresses, as the library does for messages.
+fn Rich.highlight(mut r: Rich, text: str) {
+    let from = r.chars.len()
+    r.add(text, 0)
+    let at = from
+    while at < r.chars.len() {
+        let c = r.chars[at]
+        let before = at == from || !(std.enc.hex_nibble(r.chars[at - 1].to_u8()) is .Some(_) || (r.chars[at - 1] | 32 >= 'a' && r.chars[at - 1] | 32 <= 'z'))
+        if (c == '\'' || c == '"') && before {
+            let end = at + 1
+            while end < r.chars.len() && r.chars[end] != c { end += 1 }
+            if end < r.chars.len() {
+                for i in at..end + 1 { r.marks[i] = 10 }
+                at = end + 1
+                continue
+            }
+        }
+        if c == '<' && at + 1 < r.chars.len() && r.chars[at + 1] == 'P' {
+            r.marks[at] = 1
+            at += 1
+            while at < r.chars.len() && !is_blank(r.chars[at]) { r.marks[at] = 15; at += 1 }
+            if at < r.chars.len() { r.marks[at] = 16 }
+            continue
+        }
+        if c == '>' { r.marks[at] = 1 }
+        if is_word(c) && before {
+            let end = at
+            let digits = true
+            while end < r.chars.len() && is_word(r.chars[end]) { if r.chars[end] < '0' || r.chars[end] > '9' { digits = false }; end += 1 }
+            if end < r.chars.len() && r.chars[end] == '=' && end - at <= 50 {
+                for i in at..end { r.marks[i] = 13 }
+                at = end + 1
+                while at < r.chars.len() && is_word(r.chars[at]) { r.marks[at] = 14; at += 1 }
+                continue
+            }
+            if digits {
+                if end < r.chars.len() && r.chars[end] == '.' { end += 1 }
+                while end < r.chars.len() && r.chars[end] >= '0' && r.chars[end] <= '9' { end += 1 }
+                if at > from && r.chars[at - 1] == '-' { r.marks[at - 1] = 12 }
+                for i in at..end { r.marks[i] = 12 }
+            }
+            at = end
+            if digits { continue }
+            if at < r.chars.len() && r.chars[at] == ':' && end >= 5 && r.chars[end - 1] == 's' && r.chars[end - 5] == 'h' && end + 1 < r.chars.len() && r.chars[end + 1] == '/' {
+                at = end - 5
+                while at < r.chars.len() && !is_blank(r.chars[at]) && r.chars[at] != '\n' { r.marks[at] = 11; at += 1 }
+            }
+            continue
+        }
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' { r.marks[at] = 1 }
+        at += 1
+    }
+}
+
+fn bold(s: str, color: bool) -> str { if color { "\u{1b}[1m$s\u{1b}[0m" } else { s.clone() } }
+
+pub fn usage(t: Term, u: httpie.args.Usage) needs { std.sys.Stdio } {
+    let head = Rich {}
+    head.add("    ", 1)
+    head.add("http ", 2)
+    if u.option.len() > 0 {
+        head.add(u.option, 3)
+        head.add(" ", 4)
+        if u.choices.len() > 0 { head.add("{${u.choices}}", 5); head.add(" ", 6) }
+    }
+    head.add("[METHOD]", 7)
+    head.add(" ", 8)
+    head.add("URL", 9)
+    head.add(" ", 8)
+    head.add("[REQUEST_ITEM ...]", 7)
+    let why = Rich {}
+    why.highlight("    ${unmark(u.why)}")
+    let last = Rich {}
+    last.highlight("    run 'http --help' or visit https://httpie.io/docs/cli")
+    let color = t.stderr_tty && t.colors != 0
+    err("${bold("usage:", color)}\n${head.show(t.width, color)}\n\n${bold("error", color)}:\n${why.show(t.width, color)}\n\n${bold("for more information", color)}:\n${last.show(t.width, color)}\n\n")
+}
+
+/// `level` is `info`, `warning` or `error`.
+pub fn log(t: Term, style: str, level: str, why: str) needs { std.sys.Stdio } {
+    if t.stdout_tty && ((level == "info" && t.quiet >= 1) || (level == "warning" && t.quiet >= 2)) { return }
+    let text = "${t.program}: $level: $why"
+    if !t.stderr_tty || t.colors == 0 { err("\n$text\n\n\n"); return }
+    let which: u64 = if level == "error" { 2 } else if level == "warning" { 1 } else { 0 }
+    let codes = if t.colors < 256 { ["95", "33", "31"] }
+        else if style == "pie" { ["38;5;176", "38;5;209", "38;5;167"] }
+        else if style == "pie-dark" { ["38;5;213", "38;5;215", "38;5;203"] }
+        else if style == "pie-light" { ["38;5;133", "38;5;172", "38;5;166"] }
+        else { ["95", "33", "31"] }
+    err("\n")
+    for line in text.split("\n") { err(if line.len() > 0 { "\u{1b}[${codes[which]}m${line.clone()}\u{1b}[0m\n" } else { "\n" }) }
+    err("\n\n")
+}

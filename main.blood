@@ -1,184 +1,135 @@
-/// httpie-blood: a command line HTTP client in the manner of HTTPie.
-namespace morhttp
+/// `http`, `https` and `httpie` in one program: the name it is called by decides.
+namespace httpie.main
 
-const OK: u8 = 0
-const ERROR: u8 = 1
-const TIMEOUT: u8 = 2
-const TOO_MANY_REDIRECTS: u8 = 6
-/// Largest body kept in memory for formatting or decompression.
-const MAX_BODY: u64 = 1_073_741_824
-
-fn complain(level: str, why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("\nhttpie-blood: $level: $why\n\n") }
-
-fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage:\n    httpie-blood [METHOD] URL [REQUEST_ITEM ...]\n\nerror:\n    $why\n\nfor more information:\n    run 'httpie-blood --help'\n")
-    ERROR
-}
-
-/// Standard output, and what is needed to separate messages on it.
-struct Screen { style: morhttp.output.Style, after_body: bool = false, closed: bool = false }
-
-fn Screen.write(mut s: Screen, bytes: [u8]) needs { std.sys.Stdio } {
-    if s.style.silent || s.closed || bytes.len() == 0 { return }
-    if !(std.sys.Stdio.write_out_or_broken_pipe(bytes) ?? false) { s.closed = true }
-}
-
-fn Screen.separate(mut s: Screen) needs { std.sys.Stdio } { if s.after_body && !s.style.tty { s.write("\n\n") } }
-
-fn Screen.request(mut s: Screen, r: morhttp.request.Request) needs { std.sys.Stdio } {
-    let head = s.style.shows("H")
-    let body = s.style.shows("B")
-    if head || body { s.separate() }
-    if head {
-        let text = s.style.head("${r.method} ${r.url.target} HTTP/1.1", r.shown())
-        s.write(text.view_of())
-    }
-    if body {
-        if s.style.is_raw() { s.write(r.body.view_of()) } else {
-            let text = s.style.body(r.body, morhttp.request.find(r.fields, "Content-Type") ?? "", head)
-            s.write(text.view_of())
+/// Help is stored with colour codes. U+0001 stands for a backtick that only plain output has.
+pub fn print_help(text: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "") == ""
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 1 { if !color { out.push_byte('`') }; at += 1; continue }
+        if b == 27 && !color {
+            while at < text.len() && text.byte(at) != 'm' { at += 1 }
+            at += 1
+            continue
         }
-        if s.style.tty { s.write("\n\n") }
+        out.push_byte(b)
+        at += 1
     }
-    s.after_body = body
+    let o = httpie.out.to(1)
+    o.bytes(out.view_of())
 }
 
-fn is_live(style: morhttp.output.Style, content_type: str) -> bool {
-    style.is_raw() || morhttp.output.mime_of(content_type) == "text/event-stream"
-}
-
-fn Screen.reply(mut s: Screen, mut c: morhttp.net.Connection, r: morhttp.net.Reply)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { morhttp.net.Failed } {
-    let head = s.style.shows("h")
-    let body = s.style.shows("b")
-    let meta = s.style.shows("m")
-    if head || body || meta { s.separate() }
-    if head {
-        let text = s.style.head(std.text.trim_end("HTTP/${r.version} ${r.status} ${r.reason}"), r.fields)
-        s.write(text.view_of())
-    }
-    if body {
-        let content_type = morhttp.request.find(r.fields, "Content-Type") ?? ""
-        let encoding = std.text.lower(std.text.trim(morhttp.request.find(r.fields, "Content-Encoding") ?? ""))
-        let packed = encoding.len() > 0 && encoding != "identity"
-        let live = !packed && is_live(s.style, content_type)
-        let data = std.bytes.Bytes.new()
-        let more = true
-        while more && !s.closed {
-            more = c.read_body(mut data)?
-            if live { s.write(data.view_of()); data.clear() }
-            else if data.len() > MAX_BODY { fail morhttp.net.Failed { why: "The reply's body is too large to format; use --pretty=none", timed_out: false } }
-        }
-        if packed && data.len() > 0 {
-            let plain = try { http.decode_content(encoding, data.view_of(), MAX_BODY)? } catch {
-                _ => fail morhttp.net.Failed { why: "ContentDecodingError: the body is not valid $encoding", timed_out: false }
-            }
-            data = std.bytes.Bytes.from_vec(plain)
-        }
-        if s.style.is_raw() { s.write(data.view_of()) } else if !live {
-            let text = s.style.body(data, content_type, head)
-            s.write(text.view_of())
-            // Unformatted text on a terminal still ends its last line.
-            let plain = s.style.tty && !s.style.colors && !s.style.format
-            let binary = std.bytes.find_byte(data.view_of(), 0, data.len(), 0) < data.len()
-            if plain && !binary && text.len() > 0 && text.byte(text.len() - 1) != '\n' { s.write("\n") }
-        }
-        if meta { s.write("\n\n") }
-    }
-    if meta {
-        let text = s.style.meta(r.elapsed_ns)
-        s.write(text.view_of())
-    }
-    if s.style.tty && body && !meta { s.write("\n\n") }
-    s.after_body = body
-}
-
-fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
-
-/// The exit code `--check-status` gives.
-fn code_for(status: u64, follow: bool) -> u8 {
-    if status >= 300 && status < 400 && !follow { return 3 }
-    if status >= 400 && status < 500 { return 4 }
-    if status >= 500 && status < 600 { return 5 }
-    OK
-}
-
-/// Handles one exchange; returns the next request if there is a redirect to follow.
-fn step(o: morhttp.options.Options, mut screen: Screen, r: morhttp.request.Request, mut jar: http.CookieJar, count: u64, mut code: u8) -> Option<morhttp.request.Request>
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { morhttp.net.Failed } {
-    let c = morhttp.net.open(r.url, o.timeout_ns, o.verify)?
-    let result = try converse(o, mut screen, mut c, r, mut jar, count, mut code)
-    c.close()
-    result?
-}
-
-fn converse(o: morhttp.options.Options, mut screen: Screen, mut c: morhttp.net.Connection, r: morhttp.request.Request, mut jar: http.CookieJar, count: u64, mut code: u8) -> Option<morhttp.request.Request>
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { morhttp.net.Failed } {
-    let reply = c.exchange(r)?
-    let now = std.sys.Clock.wall().ns / 1_000_000_000
-    for f in reply.fields {
-        if morhttp.request.same_name(f.name, "Set-Cookie") { let _ = jar.store_set_cookie(r.url.host, r.url.path(), r.url.https, f.value, now) }
-    }
-    let to = morhttp.request.find(reply.fields, "Location") ?? ""
-    if is_redirect(reply.status) && to.len() > 0 {
-        if count == o.max_redirects {
-            complain("error", "Too many redirects (--max-redirects=${o.max_redirects}).")
-            code = TOO_MANY_REDIRECTS
-            return .None
-        }
-        if o.follow {
-            if o.all { screen.reply(mut c, reply)? }
-            let next = try { morhttp.request.redirect(r, reply.status, to)? } catch { b => fail morhttp.net.Failed { why: "InvalidURL: ${b.why}", timed_out: false } }
-            if jar.cookie_header(next.url.host, next.url.path(), next.url.https, now) is .Some(cookies) {
-                next.fields.push(morhttp.request.Field { name: "Cookie", value: cookies })
-            }
-            return .Some(next)
+fn manual(t: httpie.say.Term) needs { std.sys.Host } {
+    if (std.sys.Env.var("HTTPIE_NO_MAN_PAGES") ?? "") == "" {
+        let look = std.sys.command("man")
+        look.args = ["1", t.program.clone()]
+        look.stdout = .Null
+        look.stderr = .Null
+        if (try std.sys.Process.run_status(look)) is .Ok(r) && r.status is .Code(0) {
+            let show = std.sys.command("man")
+            show.args = ["1", t.program.clone()]
+            let _ = try std.sys.Process.run_status(show)
+            return
         }
     }
-    if o.check_status {
-        code = code_for(reply.status, o.follow)
-        if code != OK && (!screen.style.tty || o.quiet == 1) && o.quiet < 2 { complain("warning", "HTTP ${reply.status} ${reply.reason}") }
-    }
-    screen.reply(mut c, reply)?
-    .None
+    print_help(httpie.texts.HELP)
 }
 
-fn run(args: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } {
-    let o = try { morhttp.options.parse(args)? } catch { e => return refuse(e.why) }
-    if o.help { let _ = std.sys.Stdio.write_out_or_broken_pipe(morhttp.options.HELP) ?? false; return OK }
-    if o.version { let _ = std.sys.Stdio.write_out_or_broken_pipe("${morhttp.options.VERSION}\n") ?? false; return OK }
-    let input: Option<std.bytes.Bytes> = .None
-    if o.raw is .Some(text) { input = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(text))) }
-    if !o.ignore_stdin && !std.sys.Stdio.is_tty(0) {
-        if input is .Some(_) { return refuse("Request body from stdin and --raw cannot be mixed. Pass --ignore-stdin to use --raw.") }
-        input = .Some(std.sys.Stdio.read_all_bytes(MAX_BODY) ?? return refuse("Unable to read standard input"))
-    }
-    let r = try { morhttp.request.build(o, move input)? } catch {
-        e => {
-            if e.usage { return refuse(e.why) }
-            if e.why.starts_with("httpie-blood ") { std.sys.Stdio.eprintln(e.why) } else { complain("error", e.why) }
-            return ERROR
-        }
-    }
-    let screen = Screen { style: morhttp.output.Style.of(o, std.sys.Stdio.is_tty(1)) }
-    screen.request(r)
-    if o.offline { return OK }
-    let jar = http.CookieJar.new() ?? return ERROR
-    let code: u8 = OK
-    let count: u64 = 1
-    while true {
-        let next = try { step(o, mut screen, r, mut jar, count, mut code)? } catch {
-            e => {
-                complain("error", if e.timed_out { "Request timed out (${o.timeout}s)." } else { e.why })
-                return if e.timed_out { TIMEOUT } else { ERROR }
-            }
-        }
-        r = next ?? return code
-        count += 1
-        screen.request(r)
-    }
-    code
+fn debug(t: httpie.say.Term, c: httpie.config.Config) needs { std.sys.Stdio } {
+    httpie.say.err("HTTPie ${httpie.say.VERSION} (httpie-blood)\n${std.os.target()}\n\n")
+    httpie.say.err("<Environment {'colors': ${t.colors},\n 'config': {'default_options': [${std.text.join(quoted(c.default_options), ", ")}]},\n 'config_dir': ${httpie.args.repr(c.dir)},\n 'program_name': ${httpie.args.repr(t.program)}}>\n\n<PluginManager: none, as httpie-blood cannot run plugins>\n")
 }
 
-pub fn main() -> u8 { provide { std.sys.Host } { run(std.os.args()) } }
+fn quoted(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { out.push(httpie.args.repr(a)) }
+    out
+}
+
+/// The last line of a Python traceback, with the module the error comes from.
+fn full_name(why: str) -> str {
+    let text = if httpie.url.last(why, " while doing a ") is .Some(at) { why[..at].clone() } else { why.clone() }
+    let name = text[..text.find(":") ?? text.len()].clone()
+    for n in ["ConnectionError", "SSLError", "ProxyError", "InvalidSchema", "InvalidURL", "MissingSchema", "InvalidProxyURL", "InvalidHeader", "ChunkedEncodingError", "ContentDecodingError"] {
+        if n == name { return "requests.exceptions.$text" }
+    }
+    if name == "ContentRangeError" { return "httpie.downloads.$text" }
+    if name == "ConfigFileError" { return "httpie.config.$text" }
+    text
+}
+
+fn halt(t: httpie.say.Term, style: str, h: httpie.client.Halt) -> u8 needs { std.sys.Stdio } {
+    if h.why.len() > 0 { httpie.say.log(t, style, "error", h.why) }
+    // Ctrl+C
+    if h.code == 130 && t.quiet == 0 { httpie.say.err("\n") }
+    h.code
+}
+
+fn request(move t: httpie.say.Term, move words: Vec<str>) -> u8 needs { std.sys.Host } {
+    let c = httpie.config.Config { dir: "" }
+    try { c = httpie.config.load()? } catch {
+        b => {
+            // Like the original, go on without the file.
+            httpie.say.log(t, "auto", "warning", b.why)
+            c = httpie.config.Config { dir: httpie.config.dir() }
+        }
+    }
+    let all = c.default_options.clone()
+    for w in words { all.push(w.clone()) }
+    if all.contains("--debug") {
+        debug(t, c)
+        if all.len() == 1 { return 0 }
+    }
+    let (a, extras) = try { httpie.args.parse(all)? } catch { u => { httpie.say.usage(t, u); return 1 } }
+    match a.show {
+        "help" => { print_help(httpie.texts.HELP); return 0 },
+        "manual" => { manual(t); return 0 },
+        "version" => { let o = httpie.out.to(1); o.bytes("${httpie.say.VERSION}\n"); return 0 },
+        _ => {},
+    }
+    let style = a.style.clone()
+    let trace = a.traceback || a.debug
+    let muted = false
+    let j = try { httpie.job.plan(move a, move extras, t.clone(), mut muted)? } catch {
+        httpie.prompt.Stopped { .. } => return 0
+        httpie.args.Usage { option, choices, why, raised } => {
+            if trace && raised.len() > 0 { httpie.say.err("Traceback (most recent call last):\n$raised: $why\n"); return 1 }
+            if !muted { httpie.say.usage(t, httpie.args.Usage { option, choices, why, raised }) }
+            return 1 }
+        httpie.args.Crash { why } => { httpie.say.err("$why\n"); return 1 }
+        httpie.job.BadName { text: why } => {
+            if !muted { httpie.say.err("$why\n") }
+            if trace { httpie.say.err("Traceback (most recent call last):\nhttpie.cli.nested_json.errors.NestedJSONSyntaxError: $why\n") }
+            return 1
+        }
+        std.sys.IoError { kind, path } => { httpie.say.err("OSError: ${kind.message()}: $path\n"); return 1 }
+    }
+    httpie.updates.remind(c, j.term, style)
+    if j.args.ssl_version is .Some(v) && (v == "tls1" || v == "tls1.1") {
+        return halt(j.term, style, httpie.client.Halt { code: 1, why: "SSLError: --ssl=$v is not supported by httpie-blood, which knows TLS 1.2 and 1.3" })
+    }
+    if j.args.ciphers is .Some(c) && httpie.tls.old_select(c).len() == 0 {
+        return halt(j.term, style, httpie.client.Halt { code: 1, why: "SSLError: ('No cipher can be selected.',)" })
+    }
+    let term = j.term.clone()
+    try { httpie.client.run(move j)? } catch {
+        h => {
+            if trace && h.code == 1 && h.why.len() > 0 { httpie.say.err("Traceback (most recent call last):\n${full_name(h.why)}\n"); return 1 }
+            halt(term, style, h)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let path = (std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()).into_str_lossy()
+        let name = path[(if httpie.url.last(path, "/") is .Some(at) { at + 1 } else { 0 })..].clone()
+        let t = httpie.say.Term.read(if name.len() > 0 { name } else { "http" })
+        let words = std.os.args()
+        if name == "httpie" { return try { httpie.manager.run(t, words)? } catch { h => halt(t, "auto", h) } }
+        request(move t, words)
+    }
+}
