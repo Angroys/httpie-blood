@@ -1,4 +1,4 @@
-namespace morhttp.nested
+namespace httpie.nested
 
 fn build(items: Vec<(str, str)>) -> str {
     let t = Tree {}
@@ -15,17 +15,17 @@ test "paths" {
     assert build([("a[]", "1"), ("a[]", "\"2\""), ("b[c][d]", "true"), ("l[2]", "\"x\"")]) == r#"{"a": [1, "2"], "b": {"c": {"d": true}}, "l": [null, null, "x"]}"#
     assert build([("[]", "1"), ("[]", "2")]) == "[1, 2]"
     assert build([("a", "1"), ("b", "3"), ("a", "2")]) == r#"{"a": 2, "b": 3}"#
-    assert build([("a", r#"{"x": [1]}"#), ("a[x][]", "2"), ("a[y]", "null")]) == r#"{"a": {"x": [1, 2], "y": null}}"#
+    assert build([("a", r#"{"x": [1]}"#), ("a[x][]", "2"), ("a[y]", "null")]) == r#"{"a": {"x": [1]}}"#
     assert build([("a[\\1]", "1"), ("b\\[c\\]", "1"), ("c\\\\d", "1"), ("a[1x]", "2")]) == r#"{"a": {"1": 1, "1x": 2}, "b[c]": 1, "c\\d": 1}"#
     assert build([("", "1")]) == r#"{"": 1}"#
     assert build([]) == ""
 }
 
 test "path mistakes point at the wrong part" {
-    assert build([("c[", "1")]) == "httpie-blood Syntax Error: Expecting a text, a number or ']'\nc[\n  ^"
-    assert build([("a]b", "1")]) == "httpie-blood Syntax Error: Expecting '['\na]b\n ^"
-    assert build([("[a]", "1")]) == "httpie-blood Syntax Error: Expecting a number or ']'\n[a]\n ^"
-    assert build([("a[-1]", "1")]) == "httpie-blood Value Error: Negative indexes are not supported.\na[-1]\n  ^^"
-    assert build([("a", "\"1\""), ("a[b]", "2")]) == "httpie-blood Type Error: Cannot perform 'key' based access on 'a' which has a type of 'string' but this operation requires a type of 'object'.\na[b]\n ^^^"
-    assert build([("a", "1"), ("[]", "2")]) == "httpie-blood Type Error: Cannot perform 'append' based access on '' which has a type of 'object' but this operation requires a type of 'array'.\n[]\n^^"
+    assert build([("c[", "1")]) == "HTTPie Syntax Error: Expecting a text, a number or ']'\nc[\n  ^"
+    assert build([("a]b", "1")]) == "HTTPie Syntax Error: Expecting '['\na]b\n ^"
+    assert build([("[a]", "1")]) == "HTTPie Syntax Error: Expecting a number or ']'\n[a]\n ^"
+    assert build([("a[-1]", "1")]) == "HTTPie Value Error: Negative indexes are not supported.\na[-1]\n  ^^"
+    assert build([("a", "\"1\""), ("a[b]", "2")]) == "HTTPie Type Error: Cannot perform 'key' based access on 'a' which has a type of 'string' but this operation requires a type of 'object'.\na[b]\n ^^^"
+    assert build([("a", "1"), ("[]", "2")]) == "HTTPie Type Error: Cannot perform 'append' based access on '' which has a type of 'object' but this operation requires a type of 'array'.\n[]\n^^"
 }

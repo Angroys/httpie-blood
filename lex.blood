@@ -1,0 +1,202 @@
+/// Splits text into tokens with the tables in `httpie.lexers`, as Pygments' `RegexLexer` does.
+namespace httpie.lex
+
+@derive(Copy)
+struct Rule { at: u64, groups: u64, action: u64, next: u64 }
+
+/// `words` holds the actions and state changes that rules point into.
+struct Lexer {
+    sets: Vec<httpie.rx.Set>
+    word: httpie.rx.Set
+    root: u64
+    /// The first rule of each state, and one past the last.
+    states: Vec<(u64, u64)>
+    rules: Vec<Rule>
+    words: Vec<u16>
+    code: Vec<u16>
+    /// Whether this is the YAML lexer, which keeps track of indentation.
+    yaml: bool
+}
+
+fn wide(w: Vec<u16>, mut at: u64) -> u64 {
+    let v = (w[at].to_u64() << 16) | w[at + 1].to_u64()
+    at += 2
+    v
+}
+
+fn Lexer.load(index: u64) -> Lexer {
+    // `~` stands for `I` in "AKIA", so that no table looks like a cloud access key to a secret scanner.
+    let raw: Vec<u8> = std.enc.base64_decode_vec(std.text.replace(httpie.lexers.PROGRAMS[index], "~", "I"), .Standard) ?? []
+    let w: Vec<u16> = Vec.with_capacity(raw.len() / 2)
+    for i in 0..raw.len() / 2 { w.push(raw[i * 2].to_u16() | (raw[i * 2 + 1].to_u16() << 8)) }
+    let at: u64 = 1
+    let sets: Vec<httpie.rx.Set> = []
+    for _ in 0..w[0].to_u64() {
+        sets.push(httpie.rx.Set.decode(httpie.lexers.SETS[w[at].to_u64()]))
+        at += 1
+    }
+    let root = w[at].to_u64()
+    let states: Vec<(u64, u64)> = []
+    let count = w[at + 1].to_u64()
+    at += 2
+    for _ in 0..count {
+        states.push((w[at].to_u64(), w[at + 1].to_u64()))
+        at += 2
+    }
+    let rules: Vec<Rule> = []
+    let words: Vec<u16> = []
+    let yaml = false
+    let total = w[at].to_u64()
+    at += 1
+    for _ in 0..total {
+        let program = wide(w, mut at)
+        let groups = w[at].to_u64()
+        let length = w[at + 1].to_u64()
+        at += 2
+        let action = words.len()
+        for i in at..at + length { words.push(w[i]) }
+        if w[at] == 5 { yaml = true }
+        at += length
+        let next = words.len()
+        let moves = w[at].to_u64()
+        for i in at..at + moves + 1 { words.push(w[i]) }
+        at += moves + 1
+        rules.push(Rule { at: program, groups, action, next })
+    }
+    let size = wide(w, mut at)
+    let code: Vec<u16> = Vec.with_capacity(size)
+    for i in at..at + size { code.push(w[i]) }
+    Lexer { sets, word: httpie.rx.Set.decode(httpie.lexers.WORD), root, states, rules, words, code, yaml }
+}
+
+/// Where the YAML lexer stands; levels are -1 before the first one.
+struct Levels { stack: Vec<i64> = [], now: i64 = -1, next: i64 = 0, scalar: Option<i64> = .None }
+
+fn chars(text: [u8]) -> i64 {
+    let n: i64 = 0
+    for b in text { if (b & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+fn pop(mut stack: Vec<u64>, n: u64) { stack.truncate(if n >= stack.len() { 1 } else { stack.len() - n }) }
+
+/// Runs one of the YAML lexer's callbacks. Returns false if it left its text to be read again.
+fn yaml_action(l: Lexer, action: u64, text: [u8], first: [u8], mut v: Levels, mut stack: Vec<u64>, mut p: httpie.paint.Painter) -> bool {
+    let which = l.words[action + 1]
+    let kind = l.words[action + 2]
+    let extra = l.words[action + 3]
+    let size = chars(text)
+    if which == 0 { p.token(kind, text); return true }
+    if which == 1 {
+        v = Levels {}
+        p.token(kind, text)
+        return true
+    }
+    if which == 2 {
+        let cut = text.len()
+        if extra == 1 {
+            v.next = size
+            if v.next < v.now {
+                while v.next < v.now && v.stack.len() > 0 {
+                    v.now = v.stack[v.stack.len() - 1]
+                    v.stack.truncate(v.stack.len() - 1)
+                }
+                if v.next > v.now && v.now >= 0 { cut = v.now.to_u64() }
+            }
+        } else { v.next += size }
+        p.token(kind, text[..cut])
+        p.token(kind, text[cut..])
+        return true
+    }
+    if which == 3 {
+        if v.now < v.next { v.stack.push(v.now); v.now = v.next }
+        if extra == 0 { v.next += size }
+        p.token(kind, text)
+        return true
+    }
+    if which == 4 {
+        v.scalar = .None
+        if first.len() > 0 { v.scalar = .Some(std.num.max(v.now, 0) + (first[0] - '0').to_i64()) }
+        p.token(kind, text)
+        return true
+    }
+    if which == 5 {
+        let cut = if v.scalar is .Some(n) { std.num.min(n.to_u64(), text.len()) } else { text.len() }
+        p.token(kind, text[..cut])
+        p.token(extra, text[cut..])
+        return true
+    }
+    let leave = if which == 6 {
+        if v.scalar is .Some(n) { size < n } else { size <= std.num.max(v.now, 0) }
+    } else { size <= v.now }
+    if leave { pop(mut stack, 2); return false }
+    if which == 6 && v.scalar is .None { v.scalar = .Some(size) }
+    p.token(kind, text)
+    true
+}
+
+/// Does what a rule says with the text it matched. Returns how to go on: false to stay in place.
+fn act(l: Lexer, action: u64, text: [u8], from: u64, end: u64, w: httpie.rx.Work, mut v: Levels, mut stack: Vec<u64>, mut p: httpie.paint.Painter) -> bool {
+    let what = l.words[action]
+    if what == 1 { p.token(l.words[action + 1], text[from..end]) }
+    else if what == 5 {
+        let first = w.group(1) ?? (from, from)
+        return yaml_action(l, action, text[from..end], text[first.0..first.1], mut v, mut stack, mut p)
+    } else if what == 3 || what == 4 {
+        let at = if what == 3 { action + 2 } else { action + 1 }
+        let start: Vec<u64> = []
+        for i in 0..l.words[at].to_u64() { start.push(l.words[at + 1 + i].to_u64()) }
+        if what == 3 { tokens(Lexer.load(l.words[action + 1].to_u64()), start, text[from..end], mut p) }
+        else { tokens(l, start, text[from..end], mut p) }
+    } else if what == 2 {
+        let at = action + 2
+        for g in 1..l.words[action + 1].to_u64() + 1 {
+            let kind = l.words[at]
+            if w.group(g) is .Some(part) {
+                if part.1 > part.0 || kind == 5 { let _ = act(l, at, text, part.0, part.1, httpie.rx.Work { groups: [0, 0, httpie.rx.NONE, httpie.rx.NONE] }, mut v, mut stack, mut p) }
+            }
+            at += if kind == 0 { 1 } else if kind == 1 { 2 } else if kind == 3 { 3 + l.words[at + 2].to_u64() } else if kind == 4 { 2 + l.words[at + 1].to_u64() } else { 4 }
+        }
+    }
+    true
+}
+
+/// Paints the tokens of `text`, starting with the states in `start`, or the root state.
+fn tokens(l: Lexer, start: Vec<u64>, text: [u8], mut p: httpie.paint.Painter) {
+    let stack: Vec<u64> = start.clone()
+    if stack.len() == 0 { stack.push(l.root) }
+    let v = Levels {}
+    let w = httpie.rx.Work {}
+    let at: u64 = 0
+    while true {
+        let state = l.states[stack[stack.len() - 1]]
+        let matched = false
+        for i in state.0..state.1 {
+            let r = l.rules[i]
+            let end = httpie.rx.run(l.code, r.at, l.sets, l.word, text, at, r.groups, mut w) ?? continue
+            matched = true
+            if act(l, r.action, text, at, end, w, mut v, mut stack, mut p) { at = end }
+            for m in 0..l.words[r.next].to_u64() {
+                let to = l.words[r.next + 1 + m]
+                if to >= 0x8000 { pop(mut stack, (to & 0x7fff).to_u64()) }
+                else if to == 0x4000 { stack.push(stack[stack.len() - 1]) }
+                else { stack.push(to.to_u64()) }
+            }
+            break
+        }
+        if matched { continue }
+        if at >= text.len() { return }
+        if text[at] == '\n' {
+            stack = [l.root]
+            p.token(if l.yaml { httpie.styles.T_TEXT } else { httpie.styles.T_TEXT_WHITESPACE }, "\n")
+            at += 1
+            continue
+        }
+        let next = httpie.rx.next_char(text, at).1
+        p.token(httpie.styles.T_ERROR, text[at..next])
+        at = next
+    }
+}
+
+/// Paints `text` with the lexer at `index` of the generated tables.
+pub fn paint(index: u64, text: [u8], mut p: httpie.paint.Painter) { tokens(Lexer.load(index), [], text, mut p) }

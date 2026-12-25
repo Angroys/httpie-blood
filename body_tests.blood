@@ -1,0 +1,16 @@
+namespace httpie.body
+
+test "multipart bodies stream files from disk" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("httpie-body")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("f.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("file text"))?
+        let b = of_form([httpie.job.Part { name: "a", value: "1" }, httpie.job.Part { name: "f", path, file_name: "f.txt", mime: .Some("text/plain") }], "BB")?
+        let size = b.size
+        let all = b.read_all()?.into_str_lossy()
+        assert all == "--BB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--BB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\nfile text\r\n--BB--\r\n"
+        assert size == all.len()
+        assert new_boundary() != new_boundary()
+    }
+}

@@ -1,0 +1,190 @@
+/// Request bodies: bytes in memory, or files, standard input and multipart forms read while they are sent.
+namespace httpie.body
+
+/// The original sends files in blocks of this size, and prints them that way.
+const BLOCK: u64 = 16384
+const FORM_BLOCK: u64 = 102400
+const READ: u64 = 65536
+
+/// Bytes, or a file if `path` is not empty.
+struct Piece { data: std.bytes.Bytes, path: str = "", size: u64 = 0 }
+
+pub enum Kind { Empty, Bytes, Stream, Form }
+
+pub struct Body {
+    pub kind: Kind = .Empty
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The length if it is known; 0 otherwise.
+    pub size: u64 = 0
+    /// `--chunked`: a file goes out line by line, anything else as it is.
+    pub chunked: bool = false
+    pieces: Vec<Piece> = []
+    /// The open file of the current piece or of the stream; -1 if there is none.
+    raw: i32 = -1
+    seekable: bool = false
+    piece: u64 = 0
+    at: u64 = 0
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    ended: bool = false
+}
+
+pub fn of_bytes(move data: std.bytes.Bytes) -> Body {
+    if data.len() == 0 { return Body {} }
+    let size = data.len()
+    Body { kind: .Bytes, data: move data, size }
+}
+
+/// Whether the body is sent piece by piece and printed on the way.
+pub fn Body.is_streamed(b: Body) -> bool { b.chunked || !(b.kind is .Empty || b.kind is .Bytes) }
+
+/// `raw` is an open file.
+pub fn of_file(raw: i32) -> Body needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let size: u64 = 0
+    let seekable = false
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(s) && s.kind is .File { size = s.len; seekable = true }
+    let _ = std.os.into_raw(move fd)
+    Body { kind: .Stream, raw, size, seekable }
+}
+
+fn hex(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out
+}
+
+pub fn new_boundary() -> str needs { std.sys.Random } {
+    let noise: Vec<u8> = std.sys.Random.bytes(16) ?? []
+    hex(noise)
+}
+
+fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("%22") } else if b == '\r' { out.push_str("%0D") } else if b == '\n' { out.push_str("%0A") } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+pub fn of_form(parts: Vec<httpie.job.Part>, boundary: str) -> Body needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Body { kind: .Form }
+    let text = std.bytes.Bytes.new()
+    for p in parts {
+        text.push_str("--$boundary\r\nContent-Disposition: form-data; name=")
+        push_quoted(mut text, p.name)
+        if p.path.len() == 0 {
+            text.push_str("\r\n\r\n")
+            text.push_str(p.value)
+            text.push_str("\r\n")
+            continue
+        }
+        text.push_str("; filename=")
+        push_quoted(mut text, p.file_name)
+        if p.mime is .Some(m) { text.push_str("\r\nContent-Type: $m") }
+        text.push_str("\r\n\r\n")
+        let size = std.sys.Fs.stat(p.path)?.len
+        out.size += text.len() + size
+        out.pieces.push(Piece { data: text })
+        out.pieces.push(Piece { data: std.bytes.Bytes.new(), path: p.path.clone(), size })
+        text = std.bytes.Bytes.new()
+        text.push_str("\r\n")
+    }
+    text.push_str("--$boundary--\r\n")
+    out.size += text.len()
+    out.pieces.push(Piece { data: text })
+    out
+}
+
+/// Reads the next bytes of the open file. 0 at its end.
+fn Body.read_file(mut b: Body, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(b.raw)
+    let got = if b.seekable { try std.sys.Fs.read_at(fd, b.at, most, mut b.rest) } else { try std.sys.Fs.read_some_max(fd, mut b.rest, most) }
+    let _ = std.os.into_raw(move fd)
+    let n = got?
+    b.at += n
+    n
+}
+
+/// Adds more bytes to `rest`. False at the end.
+fn Body.fill(mut b: Body) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.kind is .Stream { return b.read_file(READ)? > 0 }
+    while b.piece < b.pieces.len() {
+        if b.pieces[b.piece].path.len() == 0 {
+            b.rest.push_bytes(b.pieces[b.piece].data.view_of())
+            b.piece += 1
+            return true
+        }
+        if b.raw < 0 {
+            b.raw = std.os.into_raw(std.sys.Fs.open(b.pieces[b.piece].path, .Read)?)
+            b.seekable = true
+            b.at = 0
+        }
+        if b.read_file(READ)? > 0 { return true }
+        std.sys.Fs.close_quiet(std.os.from_raw(b.raw))
+        b.raw = -1
+        b.piece += 1
+    }
+    false
+}
+
+/// Moves the first `n` bytes of `rest` to `out`.
+fn Body.take(mut b: Body, n: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(b.rest.view_of()[..n])
+    let left = std.bytes.Bytes.with_capacity(b.rest.len() - n + READ)
+    left.push_bytes(b.rest.view_of()[n..])
+    b.rest = left
+}
+
+/// Puts the next piece to send in `out`. False once there is no more.
+pub fn Body.next(mut b: Body, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    if b.ended { return false }
+    if b.kind is .Empty { b.ended = true; return false }
+    if b.kind is .Bytes {
+        b.ended = true
+        out.push_bytes(b.data.view_of())
+        return true
+    }
+    if b.kind is .Stream && b.chunked {
+        let seen: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(b.rest.view_of(), seen, b.rest.len(), '\n')
+            if end < b.rest.len() { b.take(end + 1, mut out); return true }
+            seen = b.rest.len()
+            if !b.fill()? { break }
+        }
+    } else {
+        let most = if b.chunked { FORM_BLOCK } else { BLOCK }
+        while b.rest.len() < most { if !b.fill()? { break } }
+        if b.rest.len() >= most { b.take(most, mut out); return true }
+    }
+    b.ended = true
+    if b.rest.len() == 0 { return false }
+    b.take(b.rest.len(), mut out)
+    true
+}
+
+/// Reads everything there is.
+pub fn Body.read_all(mut b: Body) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.kind is .Bytes || b.kind is .Empty { return b.data.clone() }
+    while b.fill()? {}
+    b.ended = true
+    let out = move b.rest
+    b.rest = std.bytes.Bytes.new()
+    out
+}
+
+/// Goes back to the start for another request. Forms and `--chunked` bodies cannot: they are then sent empty,
+/// as in the original.
+pub fn Body.rewind(mut b: Body) {
+    if b.kind is .Bytes && !b.chunked { b.ended = false; return }
+    if b.kind is .Stream && !b.chunked && b.seekable {
+        b.at = 0
+        b.rest.clear()
+        b.ended = false
+    }
+}

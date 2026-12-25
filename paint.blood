@@ -1,0 +1,91 @@
+/// Writes tokens with the terminal codes of a style, as Pygments' terminal formatters do.
+namespace httpie.paint
+
+const ESC: str = "\u{1b}["
+
+pub struct Painter {
+    pub out: std.bytes.Bytes
+    on: Vec<str>
+    off: Vec<str>
+    /// Whether the terminal's own 16 colours are used.
+    auto: bool
+}
+
+/// The 16 colour style.
+pub fn Painter.auto() -> Painter {
+    let on: Vec<str> = []
+    let off: Vec<str> = []
+    for entry in httpie.styles.AUTO.split(",") {
+        let codes = ""
+        if entry.len() > 0 { for c in entry.split("+") { codes.push("$ESC${c}m") } }
+        on.push(codes)
+        off.push("${ESC}39;49;00m")
+    }
+    Painter { out: std.bytes.Bytes.new(), on, off, auto: true }
+}
+
+/// A 256 colour style, or nothing if there is none with this name.
+pub fn Painter.named(name: str) -> Option<Painter> {
+    for i in 0..httpie.styles.NAMES.len() {
+        if httpie.styles.NAMES[i] != name { continue }
+        let on: Vec<str> = []
+        let off: Vec<str> = []
+        for entry in httpie.styles.CODES[i].split(",") {
+            let slash = entry.find("/") ?? entry.len()
+            let first = entry[..slash].clone()
+            let second = if slash < entry.len() { entry[slash + 1..].clone() } else { "" }
+            on.push(if first.len() > 0 { "$ESC${first}m" } else { "" })
+            off.push(if second.len() > 0 { "$ESC${second}m" } else { "" })
+        }
+        return .Some(Painter { out: std.bytes.Bytes.new(), on, off, auto: false })
+    }
+    .None
+}
+
+/// No colours at all.
+pub fn Painter.plain() -> Painter {
+    let none: Vec<str> = []
+    for _ in httpie.styles.AUTO.split(",") { none.push("") }
+    Painter { out: std.bytes.Bytes.new(), on: none.clone(), off: none, auto: true }
+}
+
+fn Painter.piece(mut p: Painter, kind: u16, text: [u8]) {
+    p.out.push_str(p.on[kind.to_u64()])
+    p.out.push_bytes(text)
+    p.out.push_str(p.off[kind.to_u64()])
+}
+
+/// The length of the line break at `at` that Python's `splitlines` knows besides `\n`, or 0.
+fn other_break(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    if b == '\r' || b == 11 || b == 12 || (b >= 0x1c && b <= 0x1e) { return 1 }
+    if b == 0xc2 && at + 1 < text.len() && text[at + 1] == 0x85 { return 2 }
+    if b == 0xe2 && at + 2 < text.len() && text[at + 1] == 0x80 && (text[at + 2] == 0xa8 || text[at + 2] == 0xa9) { return 3 }
+    0
+}
+
+/// Codes never run over the end of a line.
+pub fn Painter.token(mut p: Painter, kind: u16, text: [u8]) {
+    if text.len() == 0 { return }
+    let plain = p.on[kind.to_u64()].len() == 0
+    if plain && p.auto { p.out.push_bytes(text); return }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '\n' {
+            if p.auto || at > from { p.piece(kind, text[from..at]) }
+            p.out.push_byte('\n')
+            at += 1
+            from = at
+            continue
+        }
+        let skip = if p.auto { other_break(text, at) } else { 0 }
+        if skip == 0 { at += 1; continue }
+        at += skip
+        // `\r\n` is one break, and the `\r` stays inside the codes.
+        if text[at - 1] == '\r' && at < text.len() && text[at] == '\n' { continue }
+        p.piece(kind, text[from..at])
+        from = at
+    }
+    if from < text.len() { p.piece(kind, text[from..]) }
+}

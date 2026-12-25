@@ -1,0 +1,250 @@
+/// A small backtracking matcher for programs compiled ahead of time from Python regular
+/// expressions. It matches at a given position only, as `re.Pattern.match(text, pos)` does.
+namespace httpie.rx
+
+const CHAR: u16 = 0
+const SET: u16 = 1
+const SPLIT: u16 = 2
+const JUMP: u16 = 3
+const SAVE: u16 = 4
+const GREEDY: u16 = 5
+const LAZY: u16 = 6
+const LINE_START: u16 = 7
+const LINE_END: u16 = 8
+const TEXT_START: u16 = 9
+const TEXT_END: u16 = 10
+const WORD_EDGE: u16 = 11
+const NOT_WORD_EDGE: u16 = 12
+const AHEAD: u16 = 13
+const NOT_AHEAD: u16 = 14
+const DONE: u16 = 16
+const SAME_AS: u16 = 17
+const TEXT_END_OR_LINE: u16 = 18
+
+pub const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Characters, as a bitmap for ASCII and sorted pairs of bounds for the rest.
+pub struct Set { low: u64, high: u64, bounds: Vec<u32> }
+
+/// Reads base64 of the gaps and lengths of the ranges, seven bits to a byte.
+pub fn Set.decode(text: str) -> Set {
+    let packed: Vec<u8> = std.enc.base64_decode_vec(text, .Standard) ?? []
+    let out = Set { low: 0, high: 0, bounds: [] }
+    let at: u64 = 0
+    let last: u32 = 0
+    while at < packed.len() {
+        let from = last + number(packed, mut at)
+        let to = from + number(packed, mut at)
+        out.bounds.push(from)
+        out.bounds.push(to)
+        for c in from..std.num.min(to + 1, 128) {
+            if c < 64 { out.low |= 1u64 << c.to_u64() } else { out.high |= 1u64 << (c - 64).to_u64() }
+        }
+        last = to
+    }
+    out
+}
+
+fn number(packed: Vec<u8>, mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while at < packed.len() {
+        let b = packed[at].to_u32()
+        at += 1
+        v |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+pub fn Set.holds(s: Set, c: u32) -> bool {
+    if c < 64 { return (s.low >> c.to_u64()) & 1 == 1 }
+    if c < 128 { return (s.high >> (c - 64).to_u64()) & 1 == 1 }
+    let lo: u64 = 0
+    let hi = s.bounds.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > s.bounds[mid * 2 + 1] { lo = mid + 1 } else if c < s.bounds[mid * 2] { hi = mid } else { return true }
+    }
+    false
+}
+
+/// The character at `at` and the position after it. A stray byte counts as one character.
+pub fn next_char(text: [u8], at: u64) -> (u32, u64) {
+    let b = text[at].to_u32()
+    if b < 0x80 { return (b, at + 1) }
+    let want: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { return (0xfffd, at + 1) }
+    let c = b & (0x7fu32 >> want.to_u32())
+    let i = at + 1
+    while i < text.len() && i < at + want && (text[i] & 0xc0) == 0x80 {
+        c = (c << 6) | (text[i] & 0x3f).to_u32()
+        i += 1
+    }
+    (c, i)
+}
+
+fn char_start(text: [u8], end: u64) -> u64 {
+    let i = end - 1
+    while i > 0 && end - i < 4 && (text[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+@derive(Copy)
+enum Undo {
+    /// Go on at `pc` from `at`.
+    Try { pc: u64, at: u64 }
+    /// Put the old value of a group's edge back.
+    Restore { slot: u64, old: u64 }
+    /// Give back one character of a greedy run, down to `least`.
+    Shorter { pc: u64, at: u64, least: u64 }
+    /// Take one more character of a lazy run.
+    Longer { pc: u64, at: u64, left: u64, set: u64 }
+}
+
+/// Work space that one search leaves for the next. `groups` holds the edges of each group.
+pub struct Work { pub groups: Vec<u64> = [], undo: Vec<Undo> = [] }
+
+/// The part of the text a group matched.
+pub fn Work.group(w: Work, i: u64) -> Option<(u64, u64)> {
+    if i * 2 + 1 >= w.groups.len() || w.groups[i * 2] == NONE || w.groups[i * 2 + 1] == NONE { return .None }
+    .Some((w.groups[i * 2], w.groups[i * 2 + 1]))
+}
+
+fn is_word(text: [u8], at: u64, word: Set) -> bool { at < text.len() && word.holds(next_char(text, at).0) }
+
+fn at_edge(text: [u8], at: u64, word: Set) -> bool {
+    (at > 0 && is_word(text, char_start(text, at), word)) != is_word(text, at, word)
+}
+
+/// Runs the program at `start` and returns where the match ends. `word` is the set of `\w`.
+pub fn run(code: Vec<u16>, base: u64, sets: Vec<Set>, word: Set, text: [u8], from: u64, groups: u64, mut w: Work) -> Option<u64> {
+    w.groups.clear()
+    for _ in 0..(groups + 1) * 2 { w.groups.push(NONE) }
+    w.undo.clear()
+    step(code, base, base, sets, word, text, from, mut w)
+}
+
+fn step(code: Vec<u16>, base: u64, start: u64, sets: Vec<Set>, word: Set, text: [u8], from: u64, mut w: Work) -> Option<u64> {
+    let floor = w.undo.len()
+    let pc = start
+    let at = from
+    while true {
+        let op = code[pc]
+        let ok = true
+        if op == CHAR {
+            let c = code[pc + 1]
+            if c < 128 {
+                ok = at < text.len() && text[at].to_u16() == c
+                at += 1
+            } else if at < text.len() {
+                let n = next_char(text, at)
+                ok = n.0 == c.to_u32()
+                at = n.1
+            } else { ok = false }
+            pc += 2
+        } else if op == SET {
+            if at < text.len() {
+                let n = next_char(text, at)
+                ok = sets[code[pc + 1].to_u64()].holds(n.0)
+                at = n.1
+            } else { ok = false }
+            pc += 2
+        } else if op == SPLIT {
+            w.undo.push(Undo.Try { pc: base + code[pc + 2].to_u64(), at })
+            pc = base + code[pc + 1].to_u64()
+        } else if op == JUMP { pc = base + code[pc + 1].to_u64() }
+        else if op == SAVE {
+            let slot = code[pc + 1].to_u64()
+            w.undo.push(Undo.Restore { slot, old: w.groups[slot] })
+            w.groups[slot] = at
+            pc += 2
+        } else if op == GREEDY || op == LAZY {
+            let set = code[pc + 1].to_u64()
+            let least = code[pc + 2].to_u64()
+            let most = if code[pc + 3] == 0xffff { NONE } else { code[pc + 3].to_u64() }
+            let count: u64 = 0
+            let shortest = at
+            while at < text.len() && count < (if op == GREEDY { most } else { least }) {
+                let n = next_char(text, at)
+                if !sets[set].holds(n.0) { break }
+                at = n.1
+                count += 1
+                if count == least { shortest = at }
+            }
+            ok = count >= least
+            pc += 4
+            if ok && op == GREEDY && at > shortest { w.undo.push(Undo.Shorter { pc, at, least: shortest }) }
+            if ok && op == LAZY && most > least { w.undo.push(Undo.Longer { pc, at, left: most - least, set }) }
+        } else if op == LINE_START { ok = at == 0 || text[at - 1] == '\n'; pc += 1 }
+        else if op == LINE_END { ok = at == text.len() || text[at] == '\n'; pc += 1 }
+        else if op == TEXT_START { ok = at == 0; pc += 1 }
+        else if op == TEXT_END { ok = at == text.len(); pc += 1 }
+        else if op == TEXT_END_OR_LINE { ok = at == text.len() || (at + 1 == text.len() && text[at] == '\n'); pc += 1 }
+        else if op == WORD_EDGE { ok = at_edge(text, at, word); pc += 1 }
+        else if op == NOT_WORD_EDGE { ok = !at_edge(text, at, word); pc += 1 }
+        else if op == AHEAD || op == NOT_AHEAD {
+            // The third word is how many characters to go back first, for a look behind.
+            let looked = at
+            let back = code[pc + 2].to_u64()
+            let can = true
+            for _ in 0..back { if looked == 0 { can = false } else { looked = char_start(text, looked) } }
+            let mark = w.undo.len()
+            let found = can && step(code, base, pc + 3, sets, word, text, looked, mut w) is .Some(_)
+            // Nothing inside is tried again, but the groups it set may have to be put back.
+            if !found { rewind(mut w, mark) }
+            ok = found == (op == AHEAD)
+            pc = base + code[pc + 1].to_u64()
+        } else if op == SAME_AS {
+            let g = code[pc + 1].to_u64()
+            let a = w.groups[g * 2]
+            let b = w.groups[g * 2 + 1]
+            ok = a != NONE && b != NONE && at + (b - a) <= text.len()
+            if ok {
+                for i in 0..b - a { if text[a + i] != text[at + i] { ok = false } }
+                at += b - a
+            }
+            pc += 2
+        } else {
+            // Done. Keep only what puts groups back, for an enclosing match.
+            let kept = floor
+            for i in floor..w.undo.len() { if w.undo[i] is .Restore { .. } { w.undo[kept] = w.undo[i]; kept += 1 } }
+            w.undo.truncate(kept)
+            return .Some(at)
+        }
+        if ok { continue }
+        let resumed = false
+        while !resumed {
+            if w.undo.len() == floor { return .None }
+            let last = w.undo[w.undo.len() - 1]
+            w.undo.truncate(w.undo.len() - 1)
+            match last {
+                .Restore { slot, old } => { w.groups[slot] = old }
+                .Try { pc: p, at: a } => { pc = p; at = a; resumed = true }
+                .Shorter { pc: p, at: a, least } => {
+                    at = char_start(text, a)
+                    pc = p
+                    if at > least { w.undo.push(Undo.Shorter { pc, at, least }) }
+                    resumed = true
+                }
+                .Longer { pc: p, at: a, left, set } => {
+                    if a >= text.len() { continue }
+                    let n = next_char(text, a)
+                    if !sets[set].holds(n.0) { continue }
+                    at = n.1
+                    pc = p
+                    if left > 1 { w.undo.push(Undo.Longer { pc, at, left: left - 1, set }) }
+                    resumed = true
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn rewind(mut w: Work, mark: u64) {
+    while w.undo.len() > mark {
+        if w.undo[w.undo.len() - 1] is .Restore { slot, old } { w.groups[slot] = old }
+        w.undo.truncate(w.undo.len() - 1)
+    }
+}

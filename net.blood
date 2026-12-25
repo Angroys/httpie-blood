@@ -1,229 +1,908 @@
-/// One request and its reply over TCP or TLS.
-namespace morhttp.net
+/// Connections: TCP, TLS and proxies, reply heads, chunked bodies and content encodings.
+namespace httpie.net
 
-const CHUNK: u64 = 65536
+const PIECE: u64 = 65536
+const MAX_LINE: u64 = 65536
 
-pub struct Failed { pub why: str, pub timed_out: bool }
+/// `why` is the whole message. `about` is whether it ends with the request it belongs to.
+pub struct Failed { pub why: str, pub timed_out: bool = false, pub about: bool = true }
 
-/// A reply up to the end of its headers.
+/// How to check the server and who the client is.
+pub struct Secure {
+    pub check: bool = true
+    /// A file or folder of certificates to trust; empty for the system's.
+    pub trust: str = ""
+    pub cert: str = ""
+    pub key: str = ""
+    /// The passphrase of the key.
+    pub pass: str = ""
+    /// The value of --ssl; empty for the best version both sides know.
+    pub version: str = ""
+    /// The value of --ciphers, which only means something for TLS 1.2.
+    pub ciphers: str = ""
+}
+
+enum Wire { Clear { fd: std.os.Fd }, Tls { stream: httpie.tls.io.Stream }, Old { fd: std.os.Fd, old: httpie.tls.Old } }
+
+@derive(Copy)
+enum Rest { Nothing, Sized { left: u64 }, Chunked { left: u64, first: bool }, UntilClose }
+
+pub struct Conn {
+    /// What is being asked for, for messages.
+    pub target: str = "/"
+    wire: Wire
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    /// Received bytes that are not used yet start at `at`.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    rest: Rest = .Nothing
+    got: u64 = 0
+    closes: bool = false
+    /// Nanoseconds for each wait; 0 for no limit.
+    limit: u64
+    /// What the connection may be used for again.
+    pub key: str
+    /// A plain HTTP proxy at the other end, which needs full URLs.
+    pub proxied: bool = false
+    pub used: bool = false
+    /// `HTTPConnectionPool(host='…', port=…)`, for messages.
+    pool: str
+}
+
 pub struct Reply {
     pub status: u64
     pub reason: str
     pub version: str
-    /// Repeated headers are next to each other, and cookies come last, as the original prints them.
-    pub fields: Vec<morhttp.request.Field>
-    pub elapsed_ns: u64
+    pub fields: Vec<httpie.fields.Field>
 }
 
-@derive(Copy)
-enum Rest { Nothing, Sized { left: u64 }, Chunked, UntilClose }
-
-pub struct Connection {
-    sock: http.Socket
-    /// Received bytes that are not used yet start at `at`.
-    rx: std.bytes.Bytes
-    at: u64
-    rest: Rest
-    chunks: http.ChunkedDecoder
-    timeout_ns: u64
+fn is_retry(e: std.sys.IoError) -> bool {
+    match e.kind { .WouldBlock => true, .Other { code } => code == 4, _ => false }
 }
 
-fn deadline(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
-    if timeout_ns == 0 { std.u64.MAX } else { std.sys.Clock.now() + timeout_ns }
+fn system(e: std.sys.IoError) -> str { "[Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}" }
+
+/// Stands in an error for Ctrl+C. No server can send it: their text is Latin-1 here.
+pub const STOPPED: str = "\u{f8ff}stopped"
+
+/// Python's name for the error class.
+fn class(e: std.sys.IoError) -> str {
+    match httpie.say.errno(e) { 4 => STOPPED, 32 => "BrokenPipeError", 53 => "ConnectionAbortedError", 54 => "ConnectionResetError", 61 => "ConnectionRefusedError", _ => "OSError" }
 }
 
-fn io_failed(e: std.sys.IoError) -> Failed {
-    Failed { why: "ConnectionError: ${e.kind.message()}", timed_out: e.kind is .TimedOut }
+fn aborted(e: std.sys.IoError) -> Failed {
+    Failed { why: "ConnectionError: ('Connection aborted.', ${class(e)}(${httpie.say.errno(e)}, ${httpie.args.repr(httpie.config.reason(e))}))" }
 }
 
-fn tls_failed(e: tls.Error) -> Failed {
-    let why = match e {
-        tls.Error.Cert { fault, .. } => "the server's certificate was refused: $fault"
-        tls.Error.Io { fault } => return io_failed(fault)
-        other => "$other"
+fn late() -> Failed { Failed { why: "", timed_out: true } }
+
+fn exceeded(pool: str, target: str, name: str, cause: str) -> Failed {
+    Failed { why: "$name: $pool: Max retries exceeded with url: $target (Caused by $cause)" }
+}
+
+/// Waits for the socket. False if the time is up. Ctrl+C ends the wait with the error EINTR; at any
+/// other time it ends the program at once, as usual.
+fn wait(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, write: bool, limit: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(if write { .Writable } else { .Readable }))?
+    // Most of the time there is nothing to wait for.
+    events.clear()
+    let first = try std.sys.Poll.wait(mut poll, mut events, .Some(0))
+    if first is .Ok(_) && events.len() > 0 { return true }
+    let watch = try std.sys.Signals.open([std.sys.Signal.Int])
+    match watch {
+        .Err(_) => wait_more(mut poll, mut events, limit, .None)?,
+        .Ok(w) => {
+            let key: Option<i32> = .None
+            if std.sys.Signals.poll_fd(w) is .Some(f) {
+                if (try std.sys.Poll.register_fd(mut poll, f, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))) is .Ok(_) { key = .Some(f.raw_fd()) }
+            }
+            let got = try wait_more(mut poll, mut events, limit, key)
+            if key is .Some(k) { let _ = try std.sys.Poll.deregister(mut poll, k) }
+            let _ = try std.sys.Signals.close(move w)
+            match got { .Ok(ready) => ready, .Err(e) => fail e }
+        },
     }
-    Failed { why: "SSLError: $why", timed_out: false }
 }
 
-/// Addresses to try, in order.
-fn lookup(host: str) -> Vec<str> needs { std.sys.Dns } fails { Failed } {
-    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
-    if literal is .Some(_) { return [host.clone()] }
-    let found = try { std.sys.Dns.resolve(host)? } catch { _ => fail Failed { why: "Couldn't resolve the host name '$host'. Please check the URL and try again.", timed_out: false } }
-    if found.len() == 0 { fail Failed { why: "Couldn't resolve the host name '$host'. Please check the URL and try again.", timed_out: false } }
-    found
-}
-
-fn dial(url: morhttp.url.Url, timeout_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Failed } {
-    let limit: Option<std.os.Timespec> = if timeout_ns == 0 { .None } else {
-        .Some(std.os.Timespec { sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() })
+fn wait_more(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, limit: u64, watched: Option<i32>) -> bool
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + limit
+    while true {
+        let left: Option<u64> = .None
+        if limit > 0 {
+            let now = std.sys.Clock.now()
+            if now >= until { return false }
+            left = .Some(std.num.max(until - now, 1_000_000))
+        }
+        events.clear()
+        try { std.sys.Poll.wait(mut poll, mut events, left)? } catch { e => { if is_retry(e) { continue }; fail e } }
+        for e in events { if watched is .Some(_) && e.token.raw == 2 { fail std.sys.io(.Other { code: 4 }, "") } }
+        if events.len() > 0 { return true }
     }
-    let last = Failed { why: "ConnectionError: no usable address", timed_out: false }
-    for text in lookup(url.host)? {
-        let ip = std.sys.IpAddr.parse(text) ?? continue
-        let fd = try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, url.port.to_u16()), limit)? } catch {
+    false
+}
+
+fn shut(move p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? {} }
+
+fn poller(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    try { std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch {
+        e => { shut(move p); fail e }
+    }
+    p
+}
+
+enum Trouble { Io { e: std.sys.IoError }, Late, Tls { e: httpie.tls.Error } }
+
+/// Sends everything.
+fn Conn.push(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+    let wire = move c.wire
+    let bad: Option<Trouble> = .None
+    match wire {
+        .Clear(fd) => {
+            let at: u64 = 0
+            let tx = std.bytes.Bytes.new()
+            while at < data.len() && bad is .None {
+                tx.clear()
+                tx.push_bytes(data[at..std.num.min(at + PIECE, data.len())])
+                let sent: u64 = 0
+                while sent < tx.len() && bad is .None {
+                    try { sent += std.sys.Net.send_from(fd, tx, sent)? } catch {
+                        e => {
+                            if !is_retry(e) { bad = .Some(.Io(e)) } else {
+                                let ok = try { wait(fd.borrow(), mut c.poll, mut c.events, true, c.limit)? } catch { x => { bad = .Some(.Io(x)); true } }
+                                if !ok { bad = .Some(.Late) }
+                            }
+                        }
+                    }
+                }
+                at += tx.len()
+            }
+            c.wire = .Clear(fd)
+        },
+        .Tls(stream) => {
+            let s = move stream
+            let at: u64 = 0
+            while bad is .None && (at < data.len() || s.wants_write()) {
+                if at < data.len() {
+                    let (next, flow) = s.write(data[at..std.num.min(at + 16384, data.len())])
+                    s = next
+                    match flow {
+                        .Moved(n) => { at += n; continue },
+                        .Blocked => {},
+                        .Ended => { bad = .Some(.Io(std.sys.io(.BrokenPipe, ""))); continue },
+                        .Failed(e) => { bad = .Some(.Tls(e)); continue },
+                    }
+                } else {
+                    match s.flush() {
+                        .Done => break,
+                        .Pending => {},
+                        .Failed(e) => { bad = .Some(.Tls(e)); continue },
+                    }
+                }
+                let ok = try { wait(s.borrow_fd(), mut c.poll, mut c.events, true, c.limit)? } catch { x => { bad = .Some(.Io(x)); true } }
+                if !ok { bad = .Some(.Late) }
+            }
+            c.wire = .Tls(s)
+        },
+        .Old { fd, old } => {
+            let o = move old
+            let at: u64 = 0
+            while bad is .None && (at < data.len() || o.out.len() > 0) {
+                if o.out.len() == 0 {
+                    let end = std.num.min(at + 16384, data.len())
+                    o.write(data[at..end])
+                    at = end
+                }
+                try { flush_old(fd, mut o, mut c.poll, mut c.events, c.limit)? } catch { t => bad = .Some(t) }
+            }
+            c.wire = .Old { fd, old: o }
+        },
+    }
+    if bad is .Some(b) { fail b }
+}
+
+/// Receives more bytes into `rx`. False once the other side has closed.
+fn Conn.pull(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+    if c.at >= c.rx.len() { c.rx.clear(); c.at = 0 } else if c.at > PIECE {
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(c.rx.view_of()[c.at..])
+        c.rx = left
+        c.at = 0
+    }
+    let wire = move c.wire
+    let bad: Option<Trouble> = .None
+    let more = false
+    match wire {
+        .Clear(fd) => {
+            while bad is .None {
+                let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut c.rx, PIECE)?) } catch {
+                    e => { if !is_retry(e) { bad = .Some(.Io(e)) }; .None }
+                }
+                if step is .Some(n) { more = n > 0; break }
+                if bad is .Some(_) { break }
+                let ok = try { wait(fd.borrow(), mut c.poll, mut c.events, false, c.limit)? } catch { x => { bad = .Some(.Io(x)); true } }
+                if !ok { bad = .Some(.Late) }
+            }
+            c.wire = .Clear(fd)
+        },
+        .Tls(stream) => {
+            let s = move stream
+            while bad is .None {
+                let (next, flow) = s.read(mut c.rx)
+                s = next
+                match flow {
+                    .Moved(_) => { more = true; break },
+                    .Ended => break,
+                    .Failed(e) => { if !(e is .Truncated { .. }) { bad = .Some(.Tls(e)) }; break },
+                    .Blocked => {},
+                }
+                let ok = try { wait(s.borrow_fd(), mut c.poll, mut c.events, s.wants_write(), c.limit)? } catch { x => { bad = .Some(.Io(x)); true } }
+                if !ok { bad = .Some(.Late) }
+            }
+            c.wire = .Tls(s)
+        },
+        .Old { fd, old } => {
+            let o = move old
+            let had = c.rx.len()
+            while bad is .None && !o.ended && c.rx.len() == had {
+                try { if !fill_old(fd, mut o, mut c.rx, mut c.poll, mut c.events, c.limit)? { break } } catch { t => bad = .Some(t) }
+            }
+            more = c.rx.len() > had
+            c.wire = .Old { fd, old: o }
+        },
+    }
+    if bad is .Some(b) { fail b }
+    more
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { wire, poll, .. } = move c
+    match wire { .Clear(fd) => { std.sys.Net.close(move fd) ?? {} }, .Tls(s) => { s.close() },
+        .Old { fd, old } => {
+            let o = move old
+            o.bye()
+            let _ = std.sys.Net.send_from(fd, o.out, 0) ?? 0
+            std.sys.Net.close(move fd) ?? {}
+        },
+    }
+    shut(move poll)
+}
+
+/// Whether the other side has closed or sent something unasked, so that the connection is of no use any more.
+pub fn Conn.is_stale(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if c.closes || !(c.rest is .Nothing) || c.at < c.rx.len() { return true }
+    let wire = move c.wire
+    let ready = true
+    match wire {
+        .Clear(fd) => { ready = wait(fd.borrow(), mut c.poll, mut c.events, false, 1) ?? true; c.wire = .Clear(fd) },
+        .Tls(s) => { c.wire = .Tls(s); ready = false },
+        .Old { fd, old } => { ready = wait(fd.borrow(), mut c.poll, mut c.events, false, 1) ?? true; c.wire = .Old { fd, old } },
+    }
+    ready
+}
+
+pub fn describe(e: httpie.tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => {
+            let why = match fault {
+                .SelfSigned => "self-signed certificate",
+                .SelfSignedRoot => "self-signed certificate in certificate chain",
+                .UnknownIssuer => "unable to get local issuer certificate",
+                .Expired => "certificate has expired",
+                .NotYetValid => "certificate is not yet valid",
+                .NameMismatch => "Hostname mismatch, certificate is not valid for this host",
+                _ => "$fault",
+            }
+            "SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: $why')"
+        },
+        .Alert { code: 40, .. } => "SSLError(1, '[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure')",
+        .Alert { code: 70, .. } => "SSLError(1, '[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version')",
+        .Alert { code: 116, .. } => "SSLError(5, '[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] tlsv13 alert certificate required')",
+        .Alert { code, .. } => "SSLError(1, 'the server refused the connection with TLS alert $code')",
+        .Protocol { at: .ServerHello, .. } => "SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number')",
+        .Truncated { .. } => "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol')",
+        .Old { why } => "SSLError(1, '$why')",
+        .Io { fault } => "SSLError(${httpie.say.errno(fault)}, ${httpie.args.repr(httpie.config.reason(fault))})",
+        other => "SSLError(1, ${httpie.args.repr("$other")})",
+    }
+}
+
+fn plain_error(why: str) -> Failed { Failed { why: why.clone(), about: false } }
+
+/// The certificates to trust.
+fn roots(s: Secure) -> httpie.tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Failed } {
+    if !s.check { return httpie.tls.TrustStore.new() }
+    if s.trust.len() == 0 { return try { httpie.tls.TrustStore.system()? } catch { e => fail Failed { why: "SSLError: ${describe(e)}" } } }
+    let st = std.sys.Fs.stat(s.trust) ?? fail plain_error("OSError: Could not find a suitable TLS CA certificate bundle, invalid path: ${s.trust}")
+    let pem: Vec<u8> = []
+    if st.kind is .Dir {
+        for e in std.sys.Fs.list(s.trust) ?? [] {
+            for b in std.sys.Fs.read("${s.trust}/${e.name}") ?? continue { pem.push(b) }
+            pem.push('\n')
+        }
+    } else { pem = try { std.sys.Fs.read(s.trust)? } catch { e => fail plain_error("${class(e)}: ${system(e)}: ${httpie.args.repr(s.trust)}") } }
+    try { httpie.tls.TrustStore.from_pem(pem)? } catch { e => fail Failed { why: "SSLError: [X509] PEM lib (${s.trust})" } }
+}
+
+fn noise() -> [u8; 32] needs { std.sys.Random } fails { Failed } {
+    let v: Vec<u8> = std.sys.Random.bytes(32) ?? fail plain_error("OSError: the system gave no random numbers")
+    httpie.tls.array32(v)
+}
+
+/// The TLS settings for a server. Problems with the user's files come up here, before anything is sent.
+fn settings(s: Secure, host: str, pool: str, target: str) -> httpie.tls.ClientConfig needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { Failed } {
+    let trust = roots(s)?
+    let name = httpie.tls.ServerName.parse(host) ?? fail exceeded(pool, target, "SSLError", "SSLError(\"'$host' cannot be checked against a certificate\")")
+    let c = httpie.tls.ClientConfig { server_name: name, roots: trust, alpn: ["http/1.1"], insecure: !s.check }
+    if s.cert.len() > 0 {
+        let pem = std.sys.Fs.read(s.cert) ?? fail plain_error("OSError: Could not find the TLS certificate file, invalid path: ${s.cert}")
+        let key = if s.key.len() > 0 { std.sys.Fs.read(s.key) ?? fail plain_error("OSError: Could not find the TLS key file, invalid path: ${s.key}") } else { pem.clone() }
+        key = try { httpie.keyfile.open(key, s.pass)? } catch { b => fail exceeded(pool, target, "SSLError", "SSLError(SSLError(${if b.why == httpie.keyfile.WRONG { "524297" } else { "1" }}, ${httpie.args.repr(b.why)}))") }
+        c.identity = .Some(try { httpie.tls.ClientIdentity.from_pem(pem, key, noise()?)? } catch {
+            Failed { why, timed_out, about } => fail Failed { why, timed_out, about }
+            httpie.tls.ServerConfigError.KeyMismatch => fail exceeded(pool, target, "SSLError", "SSLError(SSLError(116, '[X509: KEY_VALUES_MISMATCH] key values mismatch'))")
+            _ => fail exceeded(pool, target, "SSLError", "SSLError(SSLError(524297, '[SSL] PEM lib'))")
+        })
+    }
+    c
+}
+
+/// Sends what a TLS 1.2 connection has to send.
+fn flush_old(fd: std.os.Fd, mut o: httpie.tls.Old, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, limit: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+    let sent: u64 = 0
+    while sent < o.out.len() {
+        try { sent += std.sys.Net.send_from(fd, o.out, sent)? } catch {
             e => {
-                last = io_failed(e)
-                last.why = "${last.why} (${url.authority()})"
-                continue
+                if !is_retry(e) { fail Trouble.Io(e) }
+                let ok = try { wait(fd.borrow(), mut poll, mut events, true, limit)? } catch { x => fail Trouble.Io(x) }
+                if !ok { fail Trouble.Late }
             }
         }
-        return move fd
+    }
+    o.out.clear()
+}
+
+/// Receives once for a TLS 1.2 connection. False at the end.
+fn fill_old(fd: std.os.Fd, mut o: httpie.tls.Old, mut plain: std.bytes.Bytes, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, limit: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+    let raw = std.bytes.Bytes.new()
+    while true {
+        let step: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut raw, PIECE)?) } catch { e => { if !is_retry(e) { fail Trouble.Io(e) }; .None } }
+        if step is .Some(n) {
+            if n == 0 { return false }
+            break
+        }
+        let ok = try { wait(fd.borrow(), mut poll, mut events, false, limit)? } catch { x => fail Trouble.Io(x) }
+        if !ok { fail Trouble.Late }
+    }
+    try { o.take(raw.view_of(), mut plain)? } catch { f => fail Trouble.Tls(f.error()) }
+    true
+}
+
+/// Runs the TLS 1.2 handshake on a connected socket.
+fn encrypt_old(move fd: std.os.Fd, move cfg: httpie.tls.ClientConfig, host: str, ciphers: Vec<u16>, fell_back: bool, limit: u64) -> (Wire, std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random } fails { Trouble, Failed } {
+    let seed = try { noise()? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail e } }
+    let poll = try { poller(fd)? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail Trouble.Io(e) } }
+    let events: Vec<std.sys.PollEvent> = []
+    let o = httpie.tls.Old.start(move cfg, host, ciphers, fell_back, seed, std.sys.Clock.wall())
+    let none = std.bytes.Bytes.new()
+    let bad: Option<Trouble> = .None
+    try {
+        flush_old(fd, mut o, mut poll, mut events, limit)?
+        while !o.is_open() {
+            if !fill_old(fd, mut o, mut none, mut poll, mut events, limit)? || o.ended { fail Trouble.Tls(httpie.tls.Error.Truncated { at: .ServerHello }) }
+            flush_old(fd, mut o, mut poll, mut events, limit)?
+        }
+    } catch { t => bad = .Some(t) }
+    if bad is .Some(t) {
+        std.sys.Net.close(move fd) ?? {}
+        shut(move poll)
+        fail t
+    }
+    (Wire.Old { fd, old: o }, move poll)
+}
+
+/// Runs the handshake on a connected socket.
+fn encrypt(move fd: std.os.Fd, move cfg: httpie.tls.ClientConfig, limit: u64) -> (Wire, std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random } fails { Trouble, Failed } {
+    let seed = try { noise()? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail e } }
+    let poll = try { poller(fd)? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail Trouble.Io(e) } }
+    let events: Vec<std.sys.PollEvent> = []
+    loop (hs: httpie.tls.io.Handshake = httpie.tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())) {
+        let drive = try { hs.advance()? } catch { e => { shut(move poll); fail Trouble.Tls(e) } }
+        match drive {
+            .Open(stream) => break (Wire.Tls { stream }, move poll),
+            .Waiting(next) => {
+                let ok = try { wait(next.borrow_fd(), mut poll, mut events, next.wants_write(), limit)? } catch {
+                    e => { next.close(); shut(move poll); fail Trouble.Io(e) }
+                }
+                if !ok { next.close(); shut(move poll); fail Trouble.Late }
+                continue(next)
+            },
+        }
+    }
+}
+
+fn dial(host: str, port: u64, limit: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError } {
+    let most: Option<std.os.Timespec> = if limit == 0 { .None } else {
+        .Some(std.os.Timespec { sec: (limit / 1_000_000_000).to_i64(), nsec: (limit % 1_000_000_000).to_i64() })
+    }
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    let all: Vec<str> = [host.clone()]
+    if literal is .None { all = std.sys.Dns.resolve(host)? }
+    let last = std.sys.io(.NotFound, "")
+    for text in all {
+        let addr = std.sys.SocketAddr.parse_ip(text, port.to_u16()) ?? continue
+        let fd = try { std.sys.Net.connect(addr, most)? } catch { e => { last = e; continue } }
+        return fd
     }
     fail last
 }
 
-fn trust(pem: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Failed } {
-    if pem.len() == 0 {
-        return try { tls.TrustStore.system()? } catch { e => fail tls_failed(e) }
+fn pool_name(https: bool, host: str, port: u64) -> str {
+    let shown = if host.contains(":") { "[$host]" } else { host.clone() }
+    "${if https { "HTTPS" } else { "HTTP" }}ConnectionPool(host='$shown', port=$port)"
+}
+
+/// Connects for a request to `url`, through a proxy if there is one. A server that refuses TLS 1.3
+/// is asked again with TLS 1.2, unless --ssl says otherwise.
+pub fn open(url: httpie.url.Url, by: Option<httpie.proxy.Proxy>, s: Secure, limit: u64, key: str) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { Failed } {
+    let again = false
+    if s.version != "tls1.2" {
+        try { return attempt(url, by, s, limit, key, false, false)? } catch {
+            Refused { .. } => again = true
+            Failed { why, timed_out, about } => fail Failed { why, timed_out, about }
+        }
     }
-    let data = try { std.sys.Fs.read(pem)? } catch { e => fail Failed { why: "--verify: ${e.kind.message()}: '$pem'", timed_out: false } }
-    try { tls.TrustStore.from_pem(data)? } catch { e => fail tls_failed(e) }
-}
-
-/// Connects. `pem` names a file of certificates to trust instead of the system's.
-pub fn open(url: morhttp.url.Url, timeout_ns: u64, pem: str) -> Connection
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { Failed } {
-    if !url.https {
-        let fd = dial(url, timeout_ns)?
-        let sock = try { http.Socket.from_fd(move fd)? } catch { e => fail io_failed(e) }
-        return wrap(move sock, timeout_ns)
-    }
-    let roots = trust(pem)?
-    let name = tls.ServerName.parse(url.host) ?? fail Failed { why: "SSLError: '${url.host}' cannot be checked against a certificate", timed_out: false }
-    let noise: Vec<u8> = std.sys.Random.bytes(32) ?? fail Failed { why: "The system gave no random numbers.", timed_out: false }
-    let config = tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
-    let fd = dial(url, timeout_ns)?
-    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { let _ = try std.sys.Net.close(move fd); fail io_failed(e) } }
-    let shake = tls.io.Handshake.client_manual(move config, move fd, tls.array32(noise), std.sys.Clock.wall())
-    let sock = try { http.Socket.handshake(move shake, deadline(timeout_ns))? } catch {
-        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
-        e => fail tls_failed(e)
-    }
-    wrap(move sock, timeout_ns)
-}
-
-fn wrap(move sock: http.Socket, timeout_ns: u64) -> Connection {
-    Connection { sock: move sock, rx: std.bytes.Bytes.new(), at: 0, rest: .Nothing, chunks: http.ChunkedDecoder.new(), timeout_ns }
-}
-
-pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Connection { sock, .. } = move c
-    sock.close_before(std.sys.Clock.now() + 200_000_000)
-}
-
-/// Receives more bytes. Returns 0 when the server has closed the connection.
-fn Connection.fill(mut c: Connection) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
-    try { c.sock.read(mut c.rx, CHUNK, deadline(c.timeout_ns))? } catch {
-        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
-        e => fail tls_failed(e)
+    try { attempt(url, by, s, limit, key, true, again)? } catch {
+        Refused { why } => fail Failed { why }
+        Failed { why, timed_out, about } => fail Failed { why, timed_out, about }
     }
 }
 
-fn arrange(head: str) -> Vec<morhttp.request.Field> {
-    let all: Vec<morhttp.request.Field> = []
-    let cookies: Vec<morhttp.request.Field> = []
-    let lines: Vec<str> = []
-    for l in head.split("\r\n") { lines.push(l.clone()) }
-    for i in 1..lines.len() {
-        let colon = lines[i].find(":") ?? continue
-        let name = lines[i][..colon].clone()
-        let field = morhttp.request.Field { name: name.clone(), value: std.text.trim(lines[i][colon + 1..].clone()) }
-        if morhttp.request.same_name(name, "Set-Cookie") { cookies.push(field); continue }
-        let at = all.len()
-        for k in 0..all.len() { if morhttp.request.same_name(all[k].name, name) { at = k + 1 } }
-        let _ = try all.insert(at, field)
+/// The server does not want TLS 1.3.
+struct Refused { why: str }
+
+fn attempt(url: httpie.url.Url, by: Option<httpie.proxy.Proxy>, s: Secure, limit: u64, key: str, old_tls: bool, fell_back: bool) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.TlsRoots, std.sys.Random } fails { Failed, Refused } {
+    let pool = pool_name(url.https, url.host, url.port)
+    if by is .Some(p) && p.kind.starts_with("socks") { pool = "SOCKS$pool" }
+    let to_host = url.host.clone()
+    let to_port = url.port
+    let socks = false
+    let shown = if by is .Some(p) && !p.kind.starts_with("socks") && !url.https { pool_name(false, p.host, p.port) } else { pool.clone() }
+    if by is .Some(p) {
+        to_host = p.host.clone()
+        to_port = p.port
+        socks = p.kind.starts_with("socks")
+        if p.kind == "https" && url.https { fail plain_error("ProxyError: reaching an https:// address through an https:// proxy is not supported by httpie-blood; use an http:// or socks5:// proxy") }
     }
-    for c in cookies { all.push(c.clone()) }
-    all
+    if !to_host.contains(":") {
+        let labels = to_host.split(".")
+        for i in 0..labels.len() {
+            if labels[i].len() > 63 || (labels[i].len() == 0 && i + 1 < labels.len()) { fail plain_error("LocationParseError: Failed to parse: '$to_host', label empty or too long") }
+        }
+    }
+    let cfg: Option<httpie.tls.ClientConfig> = .None
+    if url.https { cfg = .Some(settings(s, url.host, pool, url.target)?) } else if by is .Some(p) && p.kind == "https" { cfg = .Some(settings(s, p.host, shown, url.target)?) }
+    let to = if by is .Some(_) && !socks { "host='$to_host', port=$to_port" } else { "host='${if url.host.contains(":") && !socks { "[${url.host}]" } else { url.host.clone() }}', port=${url.port}" }
+    let kind = "${if socks { if url.https { "SOCKSHTTPS" } else { "SOCKS" } } else if url.https { "HTTPS" } else { "HTTP" }}Connection($to)"
+    let fd = try { dial(to_host, to_port, limit)? } catch {
+        std.sys.IoError { kind: k, path } => {
+            let e = std.sys.IoError { kind: k, path }
+            if k is .TimedOut && limit > 0 { fail late() }
+            let cause = "NewConnectionError(\"$kind: Failed to establish a new connection: ${system(e)}\")"
+            if by is .Some(_) && !socks { fail exceeded(shown, target_of(url, by), "ProxyError", "ProxyError('Unable to connect to proxy', $cause)") }
+            fail exceeded(shown, url.target, "ConnectionError", cause)
+        }
+        d => {
+            // The original reports the resolver's own error here, without the request.
+            let note = match d {
+                .TemporaryFailure => "gaierror: [Errno 2] nodename nor servname provided, or not known\nCouldn’t connect to a DNS server. Please check your connection and try again.",
+                _ => "gaierror: [Errno 8] nodename nor servname provided, or not known\nCouldn’t resolve the given hostname. Please check the URL and try again.",
+            }
+            fail plain_error(note)
+        }
+    }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail aborted(e) } }
+    let poll = try { poller(fd)? } catch { e => { std.sys.Net.close(move fd) ?? {}; fail aborted(e) } }
+    let c = Conn { wire: .Clear(fd), poll, limit, key: key.clone(), pool: shown.clone() }
+    if by is .Some(p) {
+        let bad: Option<Failed> = .None
+        try { if socks { c.join_socks(p, url)? } else if url.https { c.join_tunnel(p, url)? } } catch { e => bad = .Some(e) }
+        if bad is .Some(e) {
+            c.close()
+            if e.timed_out { fail e }
+            fail if socks { exceeded(shown, url.target, "ConnectionError", "NewConnectionError(\"$kind: Failed to establish a new connection: ${e.why}\")") }
+                else { exceeded(shown, url.target, "ProxyError", "ProxyError('Unable to connect to proxy', OSError(${httpie.args.repr(e.why)}))") }
+        }
+        c.proxied = !socks && !url.https
+    }
+    if cfg is .Some(config) {
+        let Conn { wire, poll: old, .. } = move c
+        shut(move old)
+        let (safe, fresh) = match wire {
+            .Clear(raw) => try {
+                if old_tls { encrypt_old(move raw, config.clone(), if by is .Some(p) && p.kind == "https" { p.host.clone() } else { url.host.clone() }, httpie.tls.old_select(s.ciphers), fell_back, limit)? }
+                else { encrypt(move raw, config.clone(), limit)? }
+            } catch {
+                Failed { why, timed_out, about } => fail Failed { why, timed_out, about }
+                Trouble.Late => fail late()
+                Trouble.Io { e } => fail aborted(e)
+                Trouble.Tls { e } => {
+                    if !old_tls && (e is .Alert { code: 70, .. } || e is .Alert { code: 40, .. }) { fail Refused { why: "" } }
+                    let why = describe(e)
+                    if e is .Cert { fault: .NameMismatch, .. } {
+                        let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(url.host)
+                        let what = if literal is .Some(_) { "IP address" } else { "Hostname" }
+                        why = "SSLCertVerificationError(1, ${httpie.args.repr("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: $what mismatch, certificate is not valid for '${url.host}'.")})"
+                    }
+                    fail exceeded(shown, url.target, "SSLError", "SSLError($why)")
+                }
+            },
+            .Tls(x) => { x.close(); fail plain_error("OSError: the connection is encrypted already") },
+            .Old { fd: raw, .. } => { std.sys.Net.close(move raw) ?? {}; fail plain_error("OSError: the connection is encrypted already") },
+        }
+        return Conn { wire: safe, poll: fresh, limit, key: key.clone(), pool: shown, proxied: by is .Some(p) && p.kind == "https" }
+    }
+    c
 }
 
-/// Sends the request and reads the headers of the final reply.
-pub fn Connection.exchange(mut c: Connection, r: morhttp.request.Request) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
-    let started = std.sys.Clock.now()
-    let wire = r.wire()
-    try { c.sock.write_all(wire.view_of(), deadline(c.timeout_ns))? } catch {
-        std.sys.IoError { kind, path } => fail io_failed(std.sys.IoError { kind, path })
-        e => fail tls_failed(e)
+fn target_of(url: httpie.url.Url, by: Option<httpie.proxy.Proxy>) -> str {
+    if by is .Some(_) && !url.https { "${url.origin()}${url.target}" } else { url.target.clone() }
+}
+
+fn said(t: Trouble) -> Failed {
+    match t {
+        .Late => late(),
+        .Io { e } => Failed { why: system(e) },
+        .Tls { e } => Failed { why: describe(e) },
     }
-    let scanned: u64 = 0
+}
+
+/// Asks an HTTP proxy for a tunnel to the server.
+fn Conn.join_tunnel(mut c: Conn, p: httpie.proxy.Proxy, url: httpie.url.Url) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    let host = if url.host.contains(":") { "[${url.host}]" } else { url.host.clone() }
+    let text = "CONNECT $host:${url.port} HTTP/1.1\r\nHost: $host:${url.port}\r\n"
+    if p.user.len() > 0 { text.push("Proxy-Authorization: ${httpie.auth.basic(p.user, p.password)}\r\n") }
+    text.push("\r\n")
+    try { c.push(text)? } catch { t => fail said(t) }
+    let r = c.head("CONNECT", 0)?
+    if r.status != 200 { fail Failed { why: "Tunnel connection failed: ${r.status} ${std.text.trim(r.reason)}" } }
+    c.rest = .Nothing
+    c.closes = false
+}
+
+fn Conn.exactly(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    while c.rx.len() - c.at < n {
+        let more = try { c.pull()? } catch { t => fail said(t) }
+        if !more { fail Failed { why: "Connection closed unexpectedly" } }
+    }
+    let out: Vec<u8> = []
+    for b in c.rx.view_of()[c.at..c.at + n] { out.push(b) }
+    c.at += n
+    out
+}
+
+const SOCKS5_WHY: [str; 9] = ["", "General SOCKS server failure", "Connection not allowed by ruleset", "Network unreachable", "Host unreachable", "Connection refused", "TTL expired", "Command not supported, or protocol error", "Address type not supported"]
+
+fn Conn.join_socks(mut c: Conn, p: httpie.proxy.Proxy, url: httpie.url.Url) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(url.host)
+    let far = p.kind == "socks5h" || p.kind == "socks4a"
+    if ip is .None && !far {
+        // The name is looked up here unless the kind says that the proxy does it.
+        let names = std.sys.Dns.resolve(url.host) ?? fail Failed { why: "[Errno 8] nodename nor servname provided, or not known" }
+        for text in names {
+            let one: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(text)
+            if one is .Some(a) && ip is .None && (a is .V4(_) || !p.kind.starts_with("socks4")) { ip = one }
+        }
+        if ip is .None { fail Failed { why: "[Errno 8] nodename nor servname provided, or not known" } }
+    }
+    let port_high = (url.port >> 8).to_u8()
+    let port_low = (url.port & 255).to_u8()
+    let out = std.bytes.Bytes.new()
+    if p.kind.starts_with("socks4") {
+        out.push_bytes([4u8, 1, port_high, port_low])
+        if ip is .Some(a) && a is .V4(v) { out.push_bytes(v.octets()) } else {
+            if ip is .Some(_) { fail Failed { why: "SOCKS4 does not know IPv6 addresses" } }
+            out.push_bytes([0u8, 0, 0, 1])
+        }
+        out.push_str(p.user)
+        out.push_byte(0)
+        if ip is .None { out.push_str(url.host); out.push_byte(0) }
+        try { c.push(out.view_of())? } catch { t => fail said(t) }
+        let r = c.exactly(8)?
+        if r[1] != 0x5a { fail Failed { why: "0x5b: Request rejected or failed" } }
+        return
+    }
+    let login = p.user.len() > 0
+    if login { out.push_bytes([5u8, 2, 0, 2]) } else { out.push_bytes([5u8, 1, 0]) }
+    try { c.push(out.view_of())? } catch { t => fail said(t) }
+    let r = c.exactly(2)?
+    if r[0] != 5 { fail Failed { why: "SOCKS5 proxy server sent invalid data" } }
+    if r[1] == 2 && login {
+        if p.user.len() > 255 || p.password.len() > 255 { fail Failed { why: "SOCKS5 user name or password too long" } }
+        out.clear()
+        out.push_byte(1)
+        out.push_byte(p.user.len().to_u8())
+        out.push_str(p.user)
+        out.push_byte(p.password.len().to_u8())
+        out.push_str(p.password)
+        try { c.push(out.view_of())? } catch { t => fail said(t) }
+        if c.exactly(2)?[1] != 0 { fail Failed { why: "SOCKS5 authentication failed" } }
+    } else if r[1] != 0 { fail Failed { why: "All offered SOCKS5 authentication methods were rejected" } }
+    out.clear()
+    out.push_bytes([5u8, 1, 0])
+    if ip is .Some(a) {
+        match a { .V4(v) => { out.push_byte(1); out.push_bytes(v.octets()) }, .V6(v) => { out.push_byte(4); out.push_bytes(v.octets()) } }
+    } else {
+        if url.host.len() > 255 { fail Failed { why: "the host name is too long for SOCKS5" } }
+        out.push_byte(3)
+        out.push_byte(url.host.len().to_u8())
+        out.push_str(url.host)
+    }
+    out.push_byte(port_high)
+    out.push_byte(port_low)
+    try { c.push(out.view_of())? } catch { t => fail said(t) }
+    let a = c.exactly(4)?
+    if a[1] != 0 { fail Failed { why: "0x0${a[1]}: ${if a[1] < 9 { SOCKS5_WHY[a[1].to_u64()] } else { "Unknown error" }}" } }
+    let size: u64 = if a[3] == 1 { 4 } else if a[3] == 4 { 16 } else { c.exactly(1)?[0].to_u64() }
+    let _ = c.exactly(size + 2)?
+}
+
+/// Sends bytes. A server that has stopped listening may still have answered, so that is no error yet.
+pub fn Conn.send(mut c: Conn, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    try { c.push(data)? } catch { t => {
+        match t {
+            .Late => fail late(),
+            .Io { e } => { if e.kind is .BrokenPipe { return false }; fail aborted(e) },
+            .Tls { e } => fail exceeded(c.pool, c.target, "SSLError", "SSLError(${describe(e)})"),
+        }
+    } }
+    true
+}
+
+/// One line without its end. Nothing if the connection ends before anything came.
+fn Conn.line(mut c: Conn) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    let seen = c.at
     while true {
-        let found: Option<u64> = try http.scan_head(c.rx.view_of(), mut scanned)
-        if found is .None {
-            if c.rx.len() > http.MAX_REPLY_HEAD { fail Failed { why: "ConnectionError: the reply's headers are too long", timed_out: false } }
-            if c.fill()? == 0 { fail Failed { why: "ConnectionError: Remote end closed connection without response", timed_out: false } }
-            continue
+        let end = std.bytes.find_byte(c.rx.view_of(), seen, c.rx.len(), '\n')
+        if end < c.rx.len() {
+            let stop = if end > c.at && c.rx.view_of()[end - 1] == '\r' { end - 1 } else { end }
+            let out = std.slice.to_vec(c.rx.view_of()[c.at..stop])
+            c.at = end + 1
+            return .Some(out)
         }
-        let head = http.parse_reply_head(c.rx.view_of(), r.method == "HEAD") ?? fail Failed { why: "ConnectionError: the reply is not valid HTTP", timed_out: false }
-        let status = head.status.to_u64()
-        if status >= 100 && status < 200 && status != 101 {
-            // An interim reply: the real one follows.
-            let left = std.bytes.Bytes.new()
-            left.push_bytes(c.rx.view_of()[head.body_start..])
-            c.rx = left
-            scanned = 0
-            continue
-        }
-        let text = std.text.from_utf8_lossy(c.rx.view_of()[..head.body_start])
-        let line = text[..text.find("\r\n") ?? text.len()].clone()
-        c.at = head.body_start
-        c.rest = match head.framing {
-            .Empty => .Nothing
-            .Chunked => .Chunked
-            .Sized { len } => if len == 0 { .Nothing } else { .Sized { left: len } }
-            .UntilClose => .UntilClose
-        }
-        return Reply {
-            status
-            reason: if line.len() > 13 { line[13..].clone() } else { "" }
-            version: if head.minor == 0 { "1.0" } else { "1.1" }
-            fields: arrange(text)
-            elapsed_ns: std.sys.Clock.now() - started
+        if c.rx.len() - c.at > MAX_LINE { fail Failed { why: "ConnectionError: ('Connection aborted.', LineTooLong('got more than 65536 bytes when reading header line'))" } }
+        let scanned = c.rx.len() - c.at
+        let more = try { c.pull()? } catch { t => match t {
+            .Late => fail late(),
+            .Io { e } => fail aborted(e),
+            .Tls { e } => fail exceeded(c.pool, c.target, "SSLError", "SSLError(${describe(e)})"),
+        } }
+        seen = c.at + scanned
+        if !more {
+            if c.rx.len() == c.at { return .None }
+            let out = std.slice.to_vec(c.rx.view_of()[c.at..])
+            c.at = c.rx.len()
+            return .Some(out)
         }
     }
-    fail Failed { why: "ConnectionError", timed_out: false }
+    .None
 }
 
-/// Adds the next part of the body to `out`. Returns false once there is no more.
-pub fn Connection.read_body(mut c: Connection, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
-    if c.rest is .Nothing { return false }
-    if c.at >= c.rx.len() {
-        c.rx.clear()
-        c.at = 0
-        if c.fill()? == 0 { return c.ended()? }
-    }
-    let have = c.rx.len() - c.at
-    match c.rest {
-        .Sized { left } => {
-            let take = std.num.min(left, have)
-            out.push_bytes(c.rx.view_of()[c.at..c.at + take])
-            c.at += take
-            c.rest = if take == left { .Nothing } else { .Sized { left: left - take } }
+/// Header bytes stand for one character each.
+fn latin(b: [u8]) -> str {
+    if std.bytes.is_ascii(b) { return std.text.from_utf8_lossy(b) }
+    let out = std.bytes.Bytes.new()
+    for x in b { let _ = out.push_scalar(x.to_u32()) }
+    out.into_str_lossy()
+}
+
+/// Reads a reply up to its body. `most` limits the number of headers unless it is 0.
+pub fn Conn.head(mut c: Conn, method: str, most: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    c.used = true
+    while true {
+        let first = c.line()? ?? fail Failed { why: "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))" }
+        let line = latin(first)
+        if !line.starts_with("HTTP/") { fail Failed { why: "ConnectionError: ('Connection aborted.', BadStatusLine(${httpie.args.repr("$line\r\n")}))" } }
+        let gap = line.find(" ") ?? line.len()
+        let name = line[..gap].clone()
+        let rest = std.text.trim(line[gap..].clone())
+        let cut = rest.find(" ") ?? rest.len()
+        let status: u64 = std.num.parse_u64(rest[..cut].clone()) ?? 0
+        if status < 100 || status > 999 { fail Failed { why: "ConnectionError: ('Connection aborted.', BadStatusLine(${httpie.args.repr("$line\r\n")}))" } }
+        let all: Vec<httpie.fields.Field> = []
+        while true {
+            let l = latin(c.line()? ?? break)
+            if l.len() == 0 { break }
+            if (l.byte(0) == ' ' || l.byte(0) == '\t') && all.len() > 0 {
+                let k = all.len() - 1
+                all[k].value.push("\r\n$l")
+                continue
+            }
+            let colon = l.find(":") ?? continue
+            if colon == 0 { continue }
+            all.push(httpie.fields.of(l[..colon].clone(), std.text.trim_start(l[colon + 1..].clone())))
+            if most > 0 && all.len() > most { fail Failed { why: "ConnectionError: ('Connection aborted.', HTTPException('got more than $most headers'))" } }
         }
-        .UntilClose => {
-            out.push_bytes(c.rx.view_of()[c.at..])
-            c.at = c.rx.len()
-        }
-        .Chunked => {
-            let used = c.chunks.feed(c.rx.view_of()[c.at..], mut out) ?? fail Failed { why: "ChunkedEncodingError: the reply's chunks are not valid", timed_out: false }
-            c.at += used
-            if c.chunks.is_done() { c.rest = .Nothing; return false }
-            if c.at < c.rx.len() {
-                // An unfinished size line has to be read again with what follows it.
-                let left = std.bytes.Bytes.new()
-                left.push_bytes(c.rx.view_of()[c.at..])
-                c.rx = left
-                c.at = 0
-                if c.fill()? == 0 { return c.ended()? }
+        if status == 100 { continue }
+        // Repeated headers move next to the first one.
+        for i in 0..all.len() { all[i].value = std.text.trim_end(all[i].value) }
+        let fields: Vec<httpie.fields.Field> = []
+        let done: Vec<bool> = []
+        for _ in all { done.push(false) }
+        for i in 0..all.len() {
+            if done[i] { continue }
+            for k in i..all.len() {
+                if !done[k] && httpie.fields.same(all[k].name, all[i].name) { done[k] = true; fields.push(httpie.fields.of(all[i].name, all[k].value)) }
             }
         }
-        .Nothing => {}
+        let old = name == "HTTP/1.0" || name == "HTTP/0.9"
+        let hold = std.text.lower(httpie.fields.get(fields, "Connection") ?? "")
+        c.closes = if old { !hold.contains("keep-alive") } else { hold.contains("close") }
+        c.got = 0
+        let coding = std.text.lower(httpie.fields.get(fields, "Transfer-Encoding") ?? "")
+        let length: Option<u64> = .None
+        if httpie.fields.get(fields, "Content-Length") is .Some(v) { let n: Option<u64> = try std.num.parse_u64(v); length = n }
+        c.rest = if method == "HEAD" || status == 204 || status == 304 || status < 200 || (method == "CONNECT" && status == 200) { .Nothing }
+            else if coding.contains("chunked") { .Chunked { left: 0, first: true } }
+            else if length is .Some(n) { if n == 0 { .Nothing } else { .Sized { left: n } } }
+            else { c.closes = true; .UntilClose }
+        return Reply { status, reason: std.text.trim(rest[cut..].clone()), version: if old { name[5..].clone() } else { "1.1" }, fields }
     }
-    !(c.rest is .Nothing)
+    fail late()
 }
 
-/// The server closed the connection; that is only an end if no length was promised.
-fn Connection.ended(mut c: Connection) -> bool fails { Failed } {
-    if c.rest is .UntilClose { c.rest = .Nothing; return false }
-    fail Failed { why: "ChunkedEncodingError: Connection broken: the reply's body is incomplete", timed_out: false }
+fn broken(why: str) -> Failed { Failed { why: "ChunkedEncodingError: ('Connection broken: $why', $why)", about: false } }
+
+fn Conn.more(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    try { c.pull()? } catch { t => {
+        c.closes = true
+        match t {
+            .Late => fail Failed { why: "ConnectionError: ${c.pool}: Read timed out.", about: false },
+            .Io { e } => fail Failed { why: "ChunkedEncodingError: (\"Connection broken: ${class(e)}(${httpie.say.errno(e)}, ${httpie.args.repr(httpie.config.reason(e))})\", ${class(e)}(${httpie.say.errno(e)}, ${httpie.args.repr(httpie.config.reason(e))}))", about: false },
+            .Tls { e } => fail Failed { why: "SSLError: ${describe(e)}", about: false },
+        }
+    } }
+}
+
+/// Adds the next bytes of the body to `out`. False at its end.
+pub fn Conn.body(mut c: Conn, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    match c.rest {
+        .Nothing => return false,
+        .Sized { left } => {
+            if c.at >= c.rx.len() && !c.more()? {
+                c.closes = true
+                c.rest = .Nothing
+                fail broken("IncompleteRead(${c.got} bytes read, $left more expected)")
+            }
+            let n = std.num.min(left, c.rx.len() - c.at)
+            out.push_bytes(c.rx.view_of()[c.at..c.at + n])
+            c.at += n
+            c.got += n
+            c.rest = if n == left { .Nothing } else { .Sized { left: left - n } }
+        },
+        .UntilClose => {
+            if c.at >= c.rx.len() && !c.more()? { c.rest = .Nothing; return false }
+            out.push_bytes(c.rx.view_of()[c.at..])
+            c.at = c.rx.len()
+        },
+        .Chunked { left, first } => {
+            let n = left
+            if n == 0 {
+                if !first { let _ = c.line()? }
+                let line = c.line()?
+                if line is .None {
+                    c.closes = true
+                    c.rest = .Nothing
+                    fail Failed { why: "ChunkedEncodingError: Response ended prematurely", about: false }
+                }
+                let text = latin(line ?? [])
+                let size = std.text.trim(text[..text.find(";") ?? text.len()].clone())
+                let bad = size.len() == 0 || size.len() > 15
+                for i in 0..size.len() {
+                    if std.enc.hex_nibble(size.byte(i)) is .Some(d) && !bad { n = n * 16 + d.to_u64() } else { bad = true }
+                }
+                if bad {
+                    c.closes = true
+                    c.rest = .Nothing
+                    fail broken("InvalidChunkLength(got length b'$text', 0 bytes read)")
+                }
+                if n == 0 {
+                    // Trailers are dropped.
+                    while c.line()? is .Some(t) { if t.len() == 0 { break } }
+                    c.rest = .Nothing
+                    return false
+                }
+            }
+            if c.at >= c.rx.len() && !c.more()? {
+                c.closes = true
+                c.rest = .Nothing
+                fail broken("IncompleteRead(0 bytes read, $n more expected)")
+            }
+            let take = std.num.min(n, c.rx.len() - c.at)
+            out.push_bytes(c.rx.view_of()[c.at..c.at + take])
+            c.at += take
+            c.rest = .Chunked { left: n - take, first: false }
+        },
+    }
+    true
+}
+
+/// Undoes the content encodings of a reply.
+pub struct Decoding {
+    names: Vec<str> = []
+    shown: str = ""
+    /// A single gzip layer is undone on the way; anything else once it is complete.
+    zip: Option<std.compress.gzip.Decoder> = .None
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    any: bool = false
+}
+
+pub fn Decoding.of(fields: Vec<httpie.fields.Field>) -> Decoding {
+    let d = Decoding {}
+    let value = httpie.fields.get(fields, "Content-Encoding") ?? ""
+    d.shown = std.text.lower(value)
+    for n in d.shown.clone().split(",") {
+        let name = std.text.trim(n.clone())
+        if name == "gzip" || name == "x-gzip" || name == "deflate" || name == "zstd" { d.names.push(name) }
+    }
+    if d.names.len() == 1 && d.names[0] != "deflate" && d.names[0] != "zstd" { d.zip = .Some(std.compress.gzip.Decoder.new()) }
+    d
+}
+
+fn Decoding.failed(d: Decoding, why: str) -> Failed {
+    Failed { why: "ContentDecodingError: ('Received response with content-encoding: ${d.shown}, but failed to decode it.', $why)", about: false }
+}
+
+/// Takes the bytes in `part` and puts what they decode to back there.
+pub fn Decoding.step(mut d: Decoding, mut part: std.bytes.Bytes, last: bool) fails { Failed } {
+    if d.names.len() == 0 { return }
+    if part.len() > 0 { d.any = true }
+    if !d.any { return }
+    let why = "error('Error -3 while decompressing data: incorrect header check')"
+    if d.zip is .Some(z) {
+        let zip = z.clone()
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < part.len() {
+            let (used, made) = zip.push_bounded(part.view_of()[at..], 1 << 20, mut out) ?? fail d.failed(why)
+            at += used
+            if used == 0 && made == 0 { break }
+        }
+        // A stream that stops early gives what there is.
+        if last { let _ = try zip.finish(mut out) }
+        d.zip = .Some(zip)
+        part = std.bytes.Bytes.from_vec(out)
+        return
+    }
+    d.held.push_bytes(part.view_of())
+    part.clear()
+    if !last { return }
+    let data = std.slice.to_vec(d.held.view_of())
+    for i in 0..d.names.len() {
+        let name = d.names[d.names.len() - 1 - i].clone()
+        data = match name {
+            "deflate" => {
+                let raw: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options {})
+                // Some servers leave the zlib wrapper out.
+                raw ?? std.compress.deflate.inflate(data, std.compress.deflate.Options {}) ?? fail d.failed("error('Error -3 while decompressing data: invalid stored block lengths')")
+            },
+            "zstd" => std.compress.zstd.decompress(data, std.u64.MAX) ?? fail d.failed("ZstdError('Unable to decompress Zstandard data: Unknown frame descriptor')"),
+            _ => {
+                let z = std.compress.gzip.Decoder.new()
+                let out: Vec<u8> = []
+                let _ = z.push_bounded(data, std.u64.MAX, mut out) ?? fail d.failed(why)
+                out
+            },
+        }
+    }
+    part = std.bytes.Bytes.from_vec(data)
 }

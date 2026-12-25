@@ -1,0 +1,16 @@
+namespace httpie.proxy
+
+test "proxy addresses" {
+    let p = parse("socks5h://me:p%40ss@127.0.0.1:1080") ?? Proxy { kind: "", host: "", port: 0 }
+    assert p.kind == "socks5h" && p.host == "127.0.0.1" && p.port == 1080 && p.user == "me" && p.password == "p@ss"
+    assert (parse("http://p.test:8080") ?? p).port == 8080
+}
+
+test "the most exact proxy wins" {
+    provide { std.sys.Host } {
+        let u = httpie.url.parse("https://x.test/", "", false)?
+        let given: Vec<(str, str)> = [("https", "http://a:1"), ("all", "http://b:2"), ("https://x.test", "http://c:3")]
+        assert (pick(u, given) ?? "") == "http://c:3"
+        assert (pick(u, [("https", "http://a:1"), ("all", "http://b:2")]) ?? "") == "http://a:1"
+    }
+}

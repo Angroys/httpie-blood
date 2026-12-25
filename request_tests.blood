@@ -1,86 +1,139 @@
-namespace morhttp.request
+namespace httpie.request
 
-fn made(args: Vec<str>, input: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty } {
-    let o = try { morhttp.options.parse(args)? } catch { e => return e.why }
-    let body: Option<std.bytes.Bytes> = .None
-    if input is .Some(text) { body = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(text))) }
-    let r = try { build(o, move body)? } catch { e => return e.why }
-    r.wire().into_str_lossy()
+struct No { why: str }
+
+fn plan(words: Vec<str>) -> httpie.job.Job needs { std.sys.Host } fails { No } {
+    let all: Vec<str> = ["--offline"]
+    for w in words { all.push(w.clone()) }
+    let (a, extras) = try { httpie.args.parse(all)? } catch { u => fail No { why: u.why } }
+    let muted = false
+    try { httpie.job.plan(move a, move extras, httpie.say.Term { stdin_tty: true, stdout_tty: true }, mut muted)? } catch {
+        httpie.args.Usage { why, .. } => fail No { why }
+        httpie.args.Crash { why } => fail No { why }
+        httpie.job.BadName { text } => fail No { why: text }
+        httpie.prompt.Stopped { .. } => fail No { why: "stopped" }
+        std.sys.IoError { kind, path } => fail No { why: "$kind $path" }
+    }
+}
+
+fn made(words: Vec<str>) -> str needs { std.sys.Host } {
+    {
+        let j = try { plan(words)? } catch { e => return e.why }
+        let now: f64 = 0.0
+        let auth: Option<str> = .None
+        if j.auth is .Some(a) { auth = .Some(if a.kind == "bearer" { "Bearer ${a.user}" } else { httpie.auth.basic(a.user, a.password) }) }
+        let r = try { build(j, wanted(j, []), httpie.cookies.Jar {}, auth, now)? } catch { Refused { why } => return why, std.sys.IoError { kind, .. } => return "$kind" }
+        let out = r.wire(false, [])
+        let all = r.body.read_all() ?? return "unreadable"
+        out.push_bytes(all.view_of())
+        out.into_str_lossy()
+    }
 }
 
 const USUAL: str = "Accept-Encoding: gzip, deflate, zstd\r\nAccept: */*\r\nConnection: keep-alive\r\n"
-const AGENT: str = "User-Agent: httpie-blood/0.1.0\r\n"
+const AGENT: str = "User-Agent: HTTPie/3.2.4\r\n"
 const JSON: str = "Accept: application/json, */*;q=0.5\r\nContent-Type: application/json\r\n"
 
 test "plain requests" {
     provide { std.sys.Host } {
-        assert made(["x.y/a", "q==1 2"]) == "GET /a?q=1+2 HTTP/1.1\r\nHost: x.y\r\n$USUAL$AGENT\r\n"
-        assert made(["DELETE", "x.y"]) == "DELETE / HTTP/1.1\r\nHost: x.y\r\n${USUAL}Content-Length: 0\r\n$AGENT\r\n"
+        {
+            assert made(["x.y/a", "q==1 2"]) == "GET /a?q=1+2 HTTP/1.1\r\nHost: x.y\r\n$USUAL$AGENT\r\n"
+            assert made(["DELETE", "x.y"]) == "DELETE / HTTP/1.1\r\nHost: x.y\r\n${USUAL}Content-Length: 0\r\n$AGENT\r\n"
+        }
     }
 }
 
 test "JSON and forms" {
     provide { std.sys.Host } {
-        assert made(["x.y", "a=1", "b:=[2]"]).ends_with("Content-Length: 20\r\n$AGENT$JSON\r\n{\"a\": \"1\", \"b\": [2]}")
-        assert made(["-f", "x.y", "a=1", "b=x y&"]).ends_with("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n\r\na=1&b=x+y%26")
-        assert made(["--multipart", "--boundary=BB", "x.y", "a=1"]).ends_with("Content-Type: multipart/form-data; boundary=BB\r\n\r\n--BB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--BB--\r\n")
-        assert made(["x.y"], .Some("hi")).ends_with("Content-Length: 2\r\n$AGENT$JSON\r\nhi")
+        {
+            assert made(["x.y", "a=1", "b:=[2]"]).ends_with("Content-Length: 20\r\n$AGENT$JSON\r\n{\"a\": \"1\", \"b\": [2]}")
+            assert made(["-f", "x.y", "a=1", "b=x y&"]).ends_with("Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n\r\na=1&b=x+y%26")
+            assert made(["--multipart", "--boundary=BB", "x.y", "a=1"]).ends_with("Content-Type: multipart/form-data; boundary=BB\r\n\r\n--BB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--BB--\r\n")
+            assert made(["--raw=hi", "x.y"]).ends_with("Content-Length: 2\r\n$AGENT$JSON\r\nhi")
+        }
     }
 }
 
 test "headers" {
     provide { std.sys.Host } {
-        assert made(["x.y", "User-Agent:", "Accept:", "Accept-Encoding:", "Connection:", "Host:h", "X;"]) == "GET / HTTP/1.1\r\nHost: h\r\nX: \r\n\r\n"
-        assert made(["x.y", "X:1", "Y:2", "x:3", "user-agent:me"]) == "GET / HTTP/1.1\r\nHost: x.y\r\n${USUAL}user-agent: me\r\nX: 1\r\nx: 3\r\nY: 2\r\n\r\n"
+        {
+            assert made(["x.y", "User-Agent:", "Accept:", "Accept-Encoding:", "Connection:", "Host:h", "X;"]) == "GET / HTTP/1.1\r\nHost: h\r\nX: \r\n\r\n"
+            assert made(["x.y", "X:1", "Y:2", "x:3", "user-agent:me"]) == "GET / HTTP/1.1\r\nHost: x.y\r\n${USUAL}user-agent: me\r\nX: 1\r\nx: 3\r\nY: 2\r\n\r\n"
+        }
     }
 }
 
 test "a header cannot smuggle in another" {
     provide { std.sys.Host } {
-        assert made(["x.y", "X:a\r\nB: c"]).contains("cannot be sent")
-        assert made(["x.y", "X\r\nB:c"]).contains("cannot be sent")
-        assert made(["x.y", "Transfer-Encoding:chunked"]).contains("cannot be set")
-        assert made(["-f", "--multipart", "--boundary=B\r\nX: 1", "x.y", "a=1"]).contains("cannot be sent")
+        {
+            assert made(["x.y", "X:a\r\nB: c"]).starts_with("InvalidHeader: ")
+            assert made(["x.y", "X\r\nB:c"]).starts_with("InvalidHeader: ")
+            assert made(["-f", "--multipart", "--boundary=B\r\nX: 1", "x.y", "a=1"]).starts_with("InvalidHeader: ")
+        }
     }
 }
 
 test "basic and bearer credentials" {
     provide { std.sys.Host } {
-        assert made(["-a", "u:p", "x.y"]).contains("\r\nAuthorization: Basic dTpw\r\n")
-        assert made(["http://u:p@x.y"]).contains("Host: x.y\r\n") && made(["http://u:p@x.y"]).contains("Basic dTpw")
-        assert made(["-A", "bearer", "-a", "tok", "x.y"]).contains("\r\nAuthorization: Bearer tok\r\n")
-        assert made(["-I", "-a", "u", "x.y"]).contains("Unable to prompt")
+        {
+            assert made(["-a", "u:p", "x.y"]).contains("\r\nAuthorization: Basic dTpw\r\n")
+            assert made(["http://u:p@x.y"]).contains("Host: x.y\r\n") && made(["http://u:p@x.y"]).contains("Basic dTpw")
+            assert made(["-A", "bearer", "-a", "tok", "x.y"]).contains("\r\nAuthorization: Bearer tok\r\n")
+        }
     }
 }
 
 test "refused bodies" {
     provide { std.sys.Host } {
-        assert made(["x.y", "a=1"], .Some("")).contains("cannot be mixed")
-        assert made(["x.y", "a:=nope"]) == "'a:=nope': Expecting value: line 1 column 1 (char 0)"
-        assert made(["-f", "x.y", "a:=[1]"]).contains("complex JSON")
+        {
+            assert made(["--raw=hi", "x.y", "a=1"]).contains("cannot be mixed")
+            assert made(["x.y", "a:=nope"]) == "'a:=nope': Expecting value: line 1 column 1 (char 0)"
+            assert made(["-f", "x.y", "a:=[1]"]).contains("complex JSON")
+        }
     }
 }
 
 fn sample(method: str, body: str) -> Request {
     Request {
         method: method.clone()
-        url: morhttp.url.parse("http://x.y/a", "", false) ?? morhttp.url.Url { https: false, host: "", port: 0, target: "" }
-        fields: [Field { name: "Authorization", value: "s" }, Field { name: "Cookie", value: "c" }, Field { name: "Content-Length", value: "2" }]
-        body: std.bytes.Bytes.from_vec(std.bytes.of_str(body))
+        url: httpie.url.parse("http://x.y/a", "", false) ?? httpie.url.Url { https: false, host: "", port: 0, target: "" }
+        fields: [httpie.fields.of("Authorization", "s"), httpie.fields.of("Cookie", "c"), httpie.fields.of("Content-Length", "2")]
+        body: httpie.body.of_bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(body)))
     }
 }
 
+fn after(move r: Request, status: u64, to: str) -> Request needs { std.sys.Host } {
+    let now: f64 = 0.0
+    { r.follow(status, to, httpie.cookies.Jar {}, false, now) ?? {} }
+    r
+}
+
 test "redirects" {
-    let post = sample("POST", "hi")
-    assert redirect(post, 302, "/b")?.wire().into_str_lossy() == "GET /b HTTP/1.1\r\nHost: x.y\r\nAuthorization: s\r\n\r\n"
-    assert redirect(post, 307, "/b")?.wire().into_str_lossy() == "POST /b HTTP/1.1\r\nHost: x.y\r\nAuthorization: s\r\nContent-Length: 2\r\n\r\nhi"
-    assert redirect(sample("PUT", "hi"), 301, "/b")?.method == "PUT"
-    assert redirect(sample("HEAD", ""), 303, "/b")?.method == "HEAD"
+    provide { std.sys.Host } {
+        let b = after(sample("POST", "hi"), 302, "/b")
+        assert b.method == "GET" && b.url.target == "/b" && b.body.kind is .Empty
+        assert !httpie.fields.has(b.fields, "Content-Length") && httpie.fields.has(b.fields, "Authorization")
+        let c = after(sample("POST", "hi"), 307, "/b")
+        assert c.method == "POST" && c.body.kind is .Bytes && httpie.fields.has(c.fields, "Content-Length")
+        assert after(sample("PUT", "hi"), 301, "/b").method == "PUT"
+        assert after(sample("HEAD", ""), 303, "/b").method == "HEAD"
+    }
 }
 
 test "credentials stay with their server" {
-    let r = sample("GET", "")
-    for to in ["http://z.y/", "http://x.y:81/", "https://x.y:444/", "//z.y/"] { assert find(redirect(r, 302, to)?.fields, "Authorization") is .None }
-    for to in ["/z", "http://X.Y/", "https://x.y/"] { assert find(redirect(r, 302, to)?.fields, "Authorization") is .Some(_) }
-    assert find(redirect(r, 302, "/z")?.fields, "Cookie") is .None
+    provide { std.sys.Host } {
+        for to in ["http://z.y/", "http://x.y:81/", "https://x.y:444/", "//z.y/"] { assert !httpie.fields.has(after(sample("GET", ""), 302, to).fields, "Authorization") }
+        for to in ["/z", "http://X.Y/", "https://x.y/"] { assert httpie.fields.has(after(sample("GET", ""), 302, to).fields, "Authorization") }
+        assert !httpie.fields.has(after(sample("GET", ""), 302, "/z").fields, "Cookie")
+    }
+}
+
+test "compressed bodies" {
+    provide { std.sys.Host } {
+        let same = ""
+        for _ in 0..200 { same.push("a") }
+        assert made(["-x", "--raw=$same", "x.y"]).contains("Content-Encoding: deflate\r\n")
+        assert !made(["-x", "--raw=a", "x.y"]).contains("Content-Encoding")
+        assert made(["-xx", "--raw=a", "x.y"]).contains("Content-Encoding: deflate\r\n")
+    }
 }

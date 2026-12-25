@@ -1,0 +1,183 @@
+/// The `httpie` command: sessions, plugins and the description of the options.
+namespace httpie.manager
+
+const TOP: str = "usage: httpie [-h] [--debug] [--traceback] [--version] {cli,plugins} ..."
+const NO_PLUGINS: str = "httpie-blood cannot run plugins: they are written in Python and need Python's HTTPie"
+
+fn confusion(args: str) -> str {
+    "This command is only for managing HTTPie plugins.\nTo send a request, please use the http/https commands:\n\n  $$ http $args\n\n  $$ https $args\n"
+}
+
+fn listed(names: [str]) -> str {
+    let out = ""
+    for n in names { if out.len() > 0 { out.push(", ") }; out.push("'$n'") }
+    out
+}
+
+/// Ends with the usage text of the main command.
+fn missing(names: [str]) -> u8 needs { std.sys.Stdio } {
+    httpie.say.err("$TOP\nhttpie: error: Please specify one of these: ${listed(names)}\n\n")
+    1
+}
+
+fn wrong(usage: str, prog: str, why: str) -> u8 needs { std.sys.Stdio } {
+    httpie.say.err("$usage\n$prog: error: $why\n")
+    1
+}
+
+fn help(text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    httpie.main.print_help(text)
+    0
+}
+
+/// The arguments of the last command: words, and whether each known switch was there.
+struct Rest { words: Vec<str> = [], bind: bool = false, format: Option<str> = .None, help: bool = false, bad: str = "" }
+
+fn read(args: [str], switches: [str]) -> Rest {
+    let r = Rest {}
+    let at: u64 = 0
+    let plain = false
+    while at < args.len() {
+        let a = args[at].clone()
+        at += 1
+        if plain || !a.starts_with("-") || a == "-" { r.words.push(a); continue }
+        if a == "--" { plain = true; continue }
+        if a == "-h" || (a.len() > 2 && "--help".starts_with(a)) { r.help = true; return r }
+        for s in switches {
+            if s == "--bind-cookies" && a.len() > 2 && s.starts_with(a) { r.bind = true }
+            if s == "--format" {
+                let eq = a.find("=") ?? a.len()
+                let name = a[..eq].clone()
+                if (name.len() > 2 && s.starts_with(name)) || a.starts_with("-f") {
+                    if eq < a.len() && name.starts_with("--") { r.format = .Some(a[eq + 1..].clone()) }
+                    else if !a.starts_with("--") && a.len() > 2 { r.format = .Some(if a.byte(2) == '=' { a[3..].clone() } else { a[2..].clone() }) }
+                    else if at < args.len() && !args[at].starts_with("-") { r.format = .Some(args[at].clone()); at += 1 }
+                    else { r.bad = "argument -f/--format: expected one argument" }
+                }
+            }
+        }
+    }
+    r
+}
+
+fn upgrade(t: httpie.say.Term, host: str, name: str, bind: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { httpie.client.Halt } {
+    let s = try { httpie.session.open(httpie.config.dir(), name, host)? } catch { b => fail httpie.client.Halt { code: 1, why: b.text() } }
+    let title = "${httpie.args.repr(s.title())} @ ${httpie.args.repr(host)}"
+    if s.is_new() { httpie.say.log(t, "auto", "error", "$title does not exist."); return 1 }
+    let changed = try { s.upgrade(host, bind)? } catch { e => fail httpie.client.Halt { code: 1, why: "OSError: [Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}" } }
+    print(if changed { "Upgraded $title to v${httpie.say.VERSION}\n" } else { "$title is already up to date.\n" })
+    0
+}
+
+fn upgrade_all(t: httpie.say.Term, bind: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { httpie.client.Halt } {
+    let root = "${httpie.config.dir()}/sessions"
+    let code: u8 = 0
+    let hosts = try { std.sys.Fs.list(root)? } catch {
+        e => fail httpie.client.Halt { code: 1, why: "FileNotFoundError: [Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}: ${httpie.args.repr(root)}" }
+    }
+    for h in hosts {
+        for f in std.sys.Fs.list("$root/${h.name}") ?? continue {
+            if !f.name.ends_with(".json") { continue }
+            code = code | upgrade(t, h.name, f.name[..f.name.len() - 5].clone(), bind)?
+        }
+    }
+    code
+}
+
+fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+fn sessions(t: httpie.say.Term, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { httpie.client.Halt } {
+    let names = ["help", "upgrade", "upgrade-all"]
+    let at = word(args) ?? return missing(names)
+    let what = args[at].clone()
+    let rest = args[at + 1..]
+    if what == "-h" { return help(httpie.texts.SESSIONS) }
+    let r = read(rest, ["--bind-cookies"])
+    if what == "upgrade" {
+        if r.help { return help(httpie.texts.UPGRADE) }
+        if r.words.len() < 2 {
+            let need = if r.words.len() == 0 { "HOSTNAME, SESSION_NAME_OR_PATH" } else { "SESSION_NAME_OR_PATH" }
+            return wrong("usage: httpie cli sessions upgrade [-h] [--bind-cookies]\n                                   HOSTNAME SESSION_NAME_OR_PATH", "httpie cli sessions upgrade", "the following arguments are required: $need")
+        }
+        return upgrade(t, r.words[0], r.words[1], r.bind)?
+    }
+    if what == "upgrade-all" {
+        if r.help { return help(httpie.texts.UPGRADE_ALL) }
+        return upgrade_all(t, r.bind)?
+    }
+    wrong("usage: httpie cli sessions [-h] {upgrade,upgrade-all} ...", "httpie cli sessions", "argument cli_sessions_action: invalid choice: ${httpie.args.repr(what)} (choose from 'upgrade', 'upgrade-all')")
+}
+
+/// The first word that is no option; `-h` counts as one.
+fn word(args: [str]) -> Option<u64> {
+    for i in 0..args.len() { if !args[i].starts_with("-") || args[i] == "-h" || (args[i].len() > 2 && "--help".starts_with(args[i])) { return .Some(i) } }
+    .None
+}
+
+fn plugins(args: [str], prog: str, dest: str, text: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let at = word(args) ?? return missing(["help", "install", "upgrade", "uninstall", "list"])
+    let what = args[at].clone()
+    if what.starts_with("-") { return help(text) }
+    let r = read(args[at + 1..], [])
+    let page = match what {
+        "install" => httpie.texts.PLUGINS_INSTALL,
+        "upgrade" => httpie.texts.PLUGINS_UPGRADE,
+        "uninstall" => httpie.texts.PLUGINS_UNINSTALL,
+        "list" => httpie.texts.PLUGINS_LIST,
+        _ => return wrong("usage: $prog [-h] {install,upgrade,uninstall,list} ...", prog, "argument $dest: invalid choice: ${httpie.args.repr(what)} (choose from 'install', 'upgrade', 'uninstall', 'list')"),
+    }
+    if r.help { return help(page) }
+    if what == "list" { return 0 }
+    if r.words.len() == 0 { return wrong("usage: $prog $what [-h] TARGET [TARGET ...]", "$prog $what", "the following arguments are required: TARGET") }
+    for target in r.words {
+        httpie.say.err("Can't $what ${httpie.args.repr(target)}: ${if what == "uninstall" { "package is not installed" } else { NO_PLUGINS }}\n")
+    }
+    1
+}
+
+fn cli(t: httpie.say.Term, args: [str]) -> u8 needs { std.sys.Host } fails { httpie.client.Halt } {
+    let at = word(args) ?? return missing(["help", "export-args", "check-updates", "sessions", "plugins"])
+    let what = args[at].clone()
+    let rest = args[at + 1..]
+    if what.starts_with("-") { return help(httpie.texts.CLI) }
+    match what {
+        "sessions" => sessions(t, rest)?,
+        "plugins" => plugins(rest, "httpie cli plugins", "cli_plugins_action", httpie.texts.CLI_PLUGINS),
+        "check-updates" => {
+            if read(rest, []).help { return help(httpie.texts.CHECK) }
+            let c = httpie.config.load() ?? httpie.config.Config { dir: httpie.config.dir() }
+            print(httpie.updates.check(c)?)
+            0
+        },
+        "export-args" => {
+            let r = read(rest, ["--format"])
+            if r.help { return help(httpie.texts.EXPORT) }
+            let usage = "usage: httpie cli export-args [-h] [-f {json}]"
+            if r.bad.len() > 0 { return wrong(usage, "httpie cli export-args", r.bad) }
+            if r.format is .Some(f) && f != "json" { return wrong(usage, "httpie cli export-args", "argument -f/--format: invalid choice: ${httpie.args.repr(f)} (choose from 'json')") }
+            print(httpie.texts.EXPORT_ARGS)
+            0
+        },
+        _ => wrong("usage: httpie cli [-h] {export-args,check-updates,sessions,plugins} ...", "httpie cli", "argument cli_action: invalid choice: ${httpie.args.repr(what)} (choose from 'export-args', 'check-updates', 'sessions', 'plugins')"),
+    }
+}
+
+pub fn run(t: httpie.say.Term, args: Vec<str>) -> u8 needs { std.sys.Host } fails { httpie.client.Halt } {
+    let at: u64 = 0
+    while at < args.len() && args[at].starts_with("-") {
+        let a = args[at].clone()
+        if a == "-h" || (a.len() > 2 && "--help".starts_with(a)) { return help(httpie.texts.MANAGER) }
+        if a.len() > 2 && "--version".starts_with(a) { print("${httpie.say.VERSION}\n"); return 0 }
+        at += 1
+    }
+    if at == args.len() {
+        httpie.say.err("$TOP\nhttpie: error: Please specify one of these: 'cli', 'plugins'\n\n${confusion("POST pie.dev/post hello=world")}\n")
+        return 1
+    }
+    let rest = args.slice(at + 1, args.len())
+    if args[at] == "cli" { return cli(t, rest)? }
+    if args[at] == "plugins" { return plugins(rest, "httpie plugins", "plugins_action", httpie.texts.PLUGINS) }
+    httpie.say.err("$TOP\nhttpie: error: argument action: invalid choice: ${httpie.args.repr(args[at])} (choose from 'cli', 'plugins')\n")
+    if (try httpie.args.parse(args)) is .Ok(_) { httpie.say.err("${confusion(std.text.join(args, " "))}\n") }
+    1
+}

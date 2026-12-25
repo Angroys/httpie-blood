@@ -1,0 +1,13 @@
+namespace httpie.prompt
+
+fn result(keys: [u8]) -> str {
+    let line = std.bytes.Bytes.new()
+    let done = try { typed(mut line, keys)? } catch { Stopped { .. } => return "stopped" }
+    if done { line.into_str_lossy() } else { "more" }
+}
+
+test "Ctrl+C and Ctrl+D stop instead of giving an empty password" {
+    assert result("secret\r") == "secret" && result("\r") == "" && result("sec") == "more"
+    assert result([3u8]) == "stopped" && result([97u8, 98, 3]) == "stopped" && result([4u8]) == "stopped"
+    assert result([97u8, 98, 127, 99, 13]) == "ac" && result([97u8, 0xc3, 0xa9, 127, 13]) == "a" && result([97u8, 21, 98, 13]) == "b"
+}

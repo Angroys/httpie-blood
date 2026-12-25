@@ -1,0 +1,68 @@
+namespace httpie.args
+
+fn plan(words: Vec<str>) -> Result<httpie.job.Job, str> needs { std.sys.Host } {
+    {
+        let t = httpie.say.Term { stdin_tty: true, stdout_tty: true }
+        let (a, extras) = try { parse(words)? } catch { u => return .Err(u.why) }
+        let muted = false
+        try { .Ok(httpie.job.plan(move a, move extras, t, mut muted)?) } catch {
+            Usage { why, .. } => .Err(why)
+            Crash { why } => .Err(why)
+            httpie.job.BadName { text } => .Err(text)
+            httpie.prompt.Stopped { .. } => .Err("stopped")
+            std.sys.IoError { kind, path } => .Err("$kind $path")
+        }
+    }
+}
+
+fn why(words: Vec<str>) -> str needs { std.sys.Host } { match plan(words) { .Ok(_) => "ok", .Err(e) => e } }
+
+fn done(words: Vec<str>) -> httpie.job.Job needs { std.sys.Host } { match plan(words) { .Ok(j) => j, .Err(e) => httpie.job.Job { args: Args {}, term: httpie.say.Term {}, url: "refused: $e" } } }
+
+fn data(j: httpie.job.Job) -> str { if j.json is .Some(b) { b.clone().into_str_lossy() } else { "" } }
+
+test "method, URL and items" {
+    provide { std.sys.Host } {
+        let o = done(["x.y"])
+        assert o.method == "GET" && o.url == "http://x.y" && data(o) == ""
+        let p = done(["put", "x.y", "a=1"])
+        assert p.method == "put" && p.url == "http://x.y" && data(p) == r#"{"a": "1"}"#
+        let q = done(["x.y", "a=1", "b=2"])
+        assert q.method == "POST" && q.url == "http://x.y" && data(q) == r#"{"a": "1", "b": "2"}"#
+    }
+}
+
+test "options mix with words" {
+    provide { std.sys.Host } {
+        let o = done(["-vvf", "--auth=u:p", "-pHB", "--timeout", "1.5", "-Abearer", "POST", "x.y", "a=1"])
+        let half: f64 = 1.5
+        assert o.args.verbose == 2 && o.args.all && o.is_form() && !o.is_json()
+        assert (o.args.auth ?? "") == "u:p" && o.show == "HB" && (o.args.auth_type ?? "") == "bearer"
+        assert o.args.timeout == half
+        assert data(done(["--", "x.y", "-a=1"])) == r#"{"-a": "1"}"#
+        assert done(["-h", "-b", "x.y"]).show == "b"
+    }
+}
+
+test "mistakes" {
+    provide { std.sys.Host } {
+        assert why([]) == "the following arguments are required: URL"
+        assert why(["--bogus", "x"]) == "unrecognized arguments: --bogus"
+        assert why(["x", "-a"]) == "argument --auth/-a: expected one argument"
+        assert why(["x.y", "foo"]) == "'foo' is not a valid value"
+        assert why(["x", "--print=Z"]) == "Unknown output options: --print=Z"
+        assert why(["x", "--print=é"]) == "Unknown output options: --print=é"
+        assert why(["x", "--timeout=abc"]) == "argument --timeout: invalid float value: 'abc'"
+        assert why(["x", "--pretty=x"]) == "argument --pretty: invalid choice: 'x' (choose from 'all', 'colors', 'format', 'none')"
+        assert why(["x", "--json=1"]) == "argument --json/-j: ignored explicit argument '1'"
+    }
+}
+
+test "server certificates are checked unless --verify=no is given" {
+    provide { std.sys.Host } {
+        assert done(["https://x.y"]).args.verify == "yes"
+        assert done(["https://x.y", "--ssl=tls1.2", "--ciphers=HIGH", "--debug"]).args.verify == "yes"
+        assert done(["https://x.y", "--verify=no"]).args.verify == "no"
+        assert done(["https://x.y", "--verify=no", "--no-verify"]).args.verify == "yes"
+    }
+}

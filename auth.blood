@@ -1,0 +1,192 @@
+/// Credentials: basic, digest and bearer, and the `.netrc` file.
+namespace httpie.auth
+
+/// `kind` is `basic`, `digest` or `bearer`; a bearer token is in `user`.
+pub struct Auth { pub kind: str, pub user: str, pub password: str = "" }
+
+pub fn basic(user: str, password: str) -> str { "Basic ${std.enc.base64_str("$user:$password", .Standard)}" }
+
+/// Splits `user:password` at the first colon that no backslash escapes.
+pub fn split(text: str) -> (str, Option<str>) {
+    if httpie.items.parse_with(text, [":"]) is .Some(i) { return (i.key.clone(), .Some(i.value.clone())) }
+    (text.clone(), .None)
+}
+
+/// What is remembered of a digest challenge between requests.
+pub struct Digest {
+    realm: str = ""
+    nonce: str = ""
+    qop: str = ""
+    algorithm: str = ""
+    opaque: str = ""
+    last_nonce: str = ""
+    count: u64 = 0
+}
+
+/// Whether there is an answer without a new challenge.
+pub fn Digest.is_known(d: Digest) -> bool { d.last_nonce.len() > 0 }
+
+/// Reads a `WWW-Authenticate` value. False if it asks for something else.
+pub fn Digest.read(mut d: Digest, header: str) -> bool {
+    let at = httpie.url.first(std.text.lower(header), "digest ") ?? return false
+    let rest = "${header[..at].clone()}${header[at + 7..].clone()}"
+    d.realm = ""
+    d.nonce = ""
+    d.qop = ""
+    d.algorithm = ""
+    d.opaque = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        // One `name=value` up to a comma outside quotes.
+        let from = i
+        let quoted = false
+        while i < rest.len() && (quoted || rest.byte(i) != ',') {
+            if rest.byte(i) == '"' { quoted = !quoted }
+            if rest.byte(i) == '\\' && quoted { i += 1 }
+            i += 1
+        }
+        let end = std.num.min(i, rest.len())
+        i = end + 1
+        let part = std.text.trim(rest[from..end].clone())
+        let eq = part.find("=") ?? continue
+        let name = part[..eq].clone()
+        let value = part[eq + 1..].clone()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        match name {
+            "realm" => d.realm = value,
+            "nonce" => d.nonce = value,
+            "qop" => d.qop = value,
+            "algorithm" => d.algorithm = value,
+            "opaque" => d.opaque = value,
+            _ => {},
+        }
+    }
+    true
+}
+
+fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out
+}
+
+fn hash(algorithm: str, text: str) -> str {
+    match algorithm {
+        "SHA" => hex(std.crypto.sha1(text)),
+        "SHA-256" => hex(std.crypto.sha256(text)),
+        "SHA-512" => hex(std.crypto.sha512(text)),
+        _ => hex(std.crypto.md5(text)),
+    }
+}
+
+/// The `Authorization` value, or nothing if the challenge asks for what the original does not know either.
+pub fn Digest.answer(mut d: Digest, a: Auth, method: str, target: str) -> Option<str> needs { std.sys.Random } {
+    let name = if d.algorithm.len() > 0 { std.text.lower(d.algorithm) } else { "md5" }
+    let algorithm = match name { "md5" => "MD5", "md5-sess" => "MD5-SESS", "sha" => "SHA", "sha-256" => "SHA-256", "sha-512" => "SHA-512", _ => return .None }
+    if d.nonce == d.last_nonce { d.count += 1 } else { d.count = 1 }
+    let nc = hex([0u8, (d.count >> 16).to_u8(), ((d.count >> 8) & 255).to_u8(), (d.count & 255).to_u8()])
+    let noise: Vec<u8> = std.sys.Random.bytes(8) ?? return .None
+    let cnonce = hex(noise)
+    let h1 = hash(algorithm, "${a.user}:${d.realm}:${a.password}")
+    let h2 = hash(algorithm, "$method:$target")
+    if algorithm == "MD5-SESS" { h1 = hash(algorithm, "$h1:${d.nonce}:$cnonce") }
+    let answer = ""
+    if d.qop.len() == 0 { answer = hash(algorithm, "$h1:${d.nonce}:$h2") } else {
+        let has_auth = false
+        for q in d.qop.clone().split(",") { if q == "auth" { has_auth = true } }
+        if !has_auth { return .None }
+        answer = hash(algorithm, "$h1:${d.nonce}:$nc:$cnonce:auth:$h2")
+    }
+    d.last_nonce = d.nonce.clone()
+    let out = "Digest username=\"${a.user}\", realm=\"${d.realm}\", nonce=\"${d.nonce}\", uri=\"$target\", response=\"$answer\""
+    if d.opaque.len() > 0 { out.push(", opaque=\"${d.opaque}\"") }
+    if d.algorithm.len() > 0 { out.push(", algorithm=\"${d.algorithm}\"") }
+    if d.qop.len() > 0 { out.push(", qop=\"auth\", nc=$nc, cnonce=\"$cnonce\"") }
+    .Some(out)
+}
+
+struct Lexer { src: Vec<u8>, at: u64 = 0, line: u64 = 1, back: Option<str> = .None }
+
+fn Lexer.char(mut l: Lexer) -> Option<u8> {
+    if l.at >= l.src.len() { return .None }
+    let b = l.src[l.at]
+    l.at += 1
+    if b == '\n' { l.line += 1 }
+    .Some(b)
+}
+
+fn is_space(b: u8) -> bool { b == '\n' || b == '\t' || b == '\r' || b == ' ' }
+
+fn Lexer.token(mut l: Lexer) -> Option<str> {
+    if l.back is .Some(t) { let out = t.clone(); l.back = .None; return .Some(out) }
+    let first = l.char() ?? return .None
+    while is_space(first) { first = l.char() ?? return .None }
+    let out = std.bytes.Bytes.new()
+    let quoted = first == '"'
+    let next: Option<u8> = if quoted { l.char() } else { .Some(first) }
+    while next is .Some(b) {
+        if quoted { if b == '"' { break } } else if is_space(b) { break }
+        if b == '\\' { if l.char() is .Some(e) { out.push_byte(e) } } else { out.push_byte(b) }
+        next = l.char()
+    }
+    .Some(out.into_str_lossy())
+}
+
+fn Lexer.skip_line(mut l: Lexer) {
+    while l.at < l.src.len() && l.src[l.at] != '\n' { l.at += 1 }
+    if l.at < l.src.len() { l.at += 1 }
+}
+
+/// Login and password for a host. A file with a mistake in it counts as empty, as in the original.
+pub fn from_netrc(host: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let path = ""
+    if std.sys.Env.var("NETRC") is .Some(p) { path = httpie.config.expand(p) } else {
+        for name in [".netrc", "_netrc"] {
+            let p = "${httpie.config.home()}/$name"
+            if path.len() == 0 && (std.sys.Fs.exists(p) ?? false) { path = p }
+        }
+    }
+    if path.len() == 0 { return .None }
+    let l = Lexer { src: std.sys.Fs.read(path) ?? return .None }
+    let found: Option<(str, str, str)> = .None
+    let usual: Option<(str, str, str)> = .None
+    while true {
+        let line = l.line
+        let t = l.token() ?? break
+        if t.starts_with("#") {
+            if l.line == line && t.len() == 1 { l.skip_line() }
+            continue
+        }
+        let entry = if t == "machine" { l.token() ?? return .None } else if t == "default" { "default" } else if t == "macdef" {
+            let _ = l.token()
+            // The macro ends at an empty line.
+            while true {
+                if l.at >= l.src.len() { return .None }
+                let from = l.at
+                l.skip_line()
+                if l.at == from + 1 { break }
+            }
+            continue
+        } else { return .None }
+        if entry.len() == 0 { return .None }
+        let got: (str, str, str) = ("", "", "")
+        while true {
+            let before = l.line
+            let k = l.token() ?? break
+            if k.starts_with("#") { if l.line == before { l.skip_line() }; continue }
+            if k == "machine" || k == "default" || k == "macdef" { l.back = .Some(k); break }
+            if k == "login" || k == "user" { got.0 = l.token() ?? "" }
+            else if k == "account" { got.1 = l.token() ?? "" }
+            else if k == "password" { got.2 = l.token() ?? "" }
+            else { return .None }
+        }
+        if entry == host { found = .Some(got.clone()) }
+        if entry == "default" { usual = .Some(got) }
+    }
+    let e = found ?? usual ?? return .None
+    if e.0.len() == 0 && e.1.len() == 0 && e.2.len() == 0 { return .None }
+    .Some((if e.0.len() > 0 { e.0.clone() } else { e.1.clone() }, e.2.clone()))
+}

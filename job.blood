@@ -1,0 +1,368 @@
+/// What a command line asks for, after the rules HTTPie applies to its options.
+namespace httpie.job
+
+/// A mistake in the name of a nested JSON item; `text` is the whole message.
+pub struct BadName { pub text: str }
+
+/// One field of a multipart body. A file has a `path`.
+pub struct Part { pub name: str, pub value: str = "", pub path: str = "", pub file_name: str = "", pub mime: Option<str> = .None }
+
+pub enum Source {
+    Nothing
+    /// The text of `--raw`.
+    Text { text: str }
+    File { path: str }
+    Stdin
+}
+
+pub struct Job {
+    pub args: httpie.args.Args
+    pub term: httpie.say.Term
+    pub method: str = "GET"
+    pub url: str = ""
+    pub headers: Vec<httpie.fields.Field> = []
+    pub params: Vec<(str, str)> = []
+    /// Items for a JSON body, already built.
+    pub json: Option<std.bytes.Bytes> = .None
+    pub form: Vec<(str, str)> = []
+    pub parts: Vec<Part> = []
+    pub has_files: bool = false
+    pub source: Source = .Nothing
+    pub auth: Option<httpie.auth.Auth> = .None
+    /// What a session stores as credentials.
+    pub raw_auth: Option<str> = .None
+    /// An auth type was named or credentials were given.
+    pub auth_used: bool = false
+    /// Where messages go: 1, 2, a file, or -1 for nowhere.
+    pub out: i32 = 1
+    pub out_is_file: bool = false
+    /// `--download`: where the body goes, if not to a file named after it.
+    pub download_to: Option<i32> = .None
+    pub download_name: str = ""
+    pub show: str = "hb"
+    pub format: bool = false
+    pub colors: bool = false
+    pub style: httpie.args.Format = httpie.args.Format {}
+}
+
+pub fn Job.is_json(j: Job) -> bool { j.args.request_type == "json" }
+pub fn Job.is_multipart(j: Job) -> bool { j.args.request_type == "multipart" }
+pub fn Job.is_form(j: Job) -> bool { j.args.request_type == "form" || j.is_multipart() }
+/// Whether there is anything to send as a body.
+pub fn Job.has_data(j: Job) -> bool {
+    match j.source {
+        .Nothing => j.json is .Some(_) || j.form.len() > 0,
+        .Text { text } => text.len() > 0,
+        _ => true,
+    }
+}
+
+fn wrong(why: str) -> httpie.args.Usage { httpie.args.Usage { why: why.clone() } }
+
+/// A mistake in a request item.
+fn bad_item(why: str) -> httpie.args.Usage { httpie.args.Usage { why: why.clone(), raised: "httpie.cli.exceptions.ParseError" } }
+
+/// Items with the same name move next to the first one.
+fn grouped(all: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let done: Vec<str> = []
+    for a in all {
+        if done.contains(a.0) { continue }
+        done.push(a.0.clone())
+        for b in all { if b.0 == a.0 { out.push((b.0.clone(), b.1.clone())) } }
+    }
+    out
+}
+
+fn grouped_parts(all: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let done: Vec<str> = []
+    for a in all {
+        if done.contains(a.name) { continue }
+        done.push(a.name.clone())
+        for b in all { if b.name == a.name { out.push(b.clone()) } }
+    }
+    out
+}
+
+fn read_text(i: httpie.items.Item) -> str needs { std.sys.Fs, std.sys.Env } fails { httpie.args.Usage } {
+    let raw = try { std.sys.Fs.read(httpie.config.expand(i.value))? } catch { e => fail file_error(i, httpie.config.expand(i.value), e) }
+    if !std.bytes.is_valid_utf8(raw) {
+        fail bad_item("${httpie.args.repr(i.orig)}: cannot embed the content of ${httpie.args.repr(i.value)}, not a UTF-8 or ASCII-encoded text file")
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+fn file_error(i: httpie.items.Item, path: str, e: std.sys.IoError) -> httpie.args.Usage {
+    bad_item("${httpie.args.repr(i.orig)}: [Errno ${httpie.say.errno(e)}] ${httpie.config.reason(e)}: ${httpie.args.repr(path)}")
+}
+
+fn no_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\n' { end -= 1 }
+    s[..end].clone()
+}
+
+/// How Python writes a JSON value as text, which is what a form field holds.
+fn form_text(text: str) -> str fails { httpie.args.Usage } {
+    let bad = "Cannot use complex JSON value types with --form/--multipart."
+    let nodes = httpie.json.parse(text) ?? fail bad_item(bad)
+    let n = nodes[0]
+    let raw = std.text.from_utf8_lossy(std.bytes.of_str(text)[n.from.to_u64()..n.end.to_u64()])
+    if n.kind == '"' { return httpie.json.name_of(text, n) }
+    if n.kind == '{' || n.kind == '[' || raw == "null" { fail bad_item(bad) }
+    if raw == "true" { return "True" }
+    if raw == "false" { return "False" }
+    if raw == "NaN" { return "nan" }
+    if raw == "Infinity" { return "inf" }
+    if raw == "-Infinity" { return "-inf" }
+    let out = std.bytes.Bytes.new()
+    httpie.json.push_scalar_value(mut out, text, n, true)
+    out.into_str_lossy()
+}
+
+fn Job.read_items(mut j: Job, items: Vec<httpie.items.Item>) needs { std.sys.Fs, std.sys.Env } fails { httpie.args.Usage, BadName } {
+    let as_json = !j.is_form()
+    let files: Vec<Part> = []
+    if as_json {
+        let names: Vec<(httpie.items.Item, str)> = []
+        for i in items {
+            if !i.is_data() || i.sep == "@" { continue }
+            let text = if i.sep.ends_with("@") { read_text(i)? } else { i.value.clone() }
+            if i.sep.starts_with(":=") {
+                let _ = try { httpie.json.parse(text)? } catch { b => fail bad_item("${httpie.args.repr(i.orig)}: ${b.describe(text)}") }
+            } else { text = httpie.json.quote(text) }
+            names.push((i.clone(), text))
+        }
+        if names.len() > 0 {
+            let tree = httpie.nested.Tree {}
+            for n in names {
+                try { tree.set(n.0.key, n.1)? } catch {
+                    httpie.nested.BadPath { kind, why, source, from, end } => fail BadName { text: httpie.nested.BadPath { kind, why, source, from, end }.describe() }
+                    httpie.json.Bad { why, .. } => fail bad_item(why)
+                }
+            }
+            j.json = .Some(tree.text())
+        }
+    }
+    let params: Vec<(str, str)> = []
+    let form: Vec<(str, str)> = []
+    let parts: Vec<Part> = []
+    for i in items {
+        match i.sep {
+            ":" => httpie.fields.add(mut j.headers, httpie.fields.Field { name: i.key.clone(), value: i.value.clone(), unset: i.value.len() == 0 }),
+            ";" => {
+                if i.value.len() > 0 { fail bad_item("Invalid item ${httpie.args.repr(i.orig)} (to specify an empty header use `Header;`)") }
+                httpie.fields.add(mut j.headers, httpie.fields.of(i.key, ""))
+            },
+            ":@" => httpie.fields.add(mut j.headers, httpie.fields.of(i.key, no_newlines(read_text(i)?))),
+            "==" => params.push((i.key.clone(), i.value.clone())),
+            "==@" => params.push((i.key.clone(), no_newlines(read_text(i)?))),
+            "@" => {
+                let name = i.value.clone()
+                let kind = ""
+                if httpie.url.first(name, ";type=") is .Some(at) {
+                    let rest = name[at + 6..].clone()
+                    kind = rest[..rest.find(";type=") ?? rest.len()].clone()
+                    name = name[..at].clone()
+                }
+                let path = httpie.config.expand(name)
+                let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail file_error(i, path, e) }
+                let is_dir = (try std.sys.Fs.stat_fd(fd)) is .Ok(s) && s.kind is .Dir
+                std.sys.Fs.close_quiet(move fd)
+                if is_dir { fail bad_item("${httpie.args.repr(i.orig)}: [Errno 21] Is a directory: ${httpie.args.repr(path)}") }
+                let base = name[(if httpie.url.last(name, "/") is .Some(at) { at + 1 } else { 0 })..].clone()
+                let part = Part { name: i.key.clone(), path, file_name: base, mime: if kind.len() > 0 { .Some(kind) } else { httpie.mime.of_file(name) } }
+                files.push(part.clone())
+                parts.push(part)
+            },
+            _ => {
+                if as_json { continue }
+                let text = if i.sep == "=@" { read_text(i)? } else if i.sep.starts_with(":=") {
+                    let raw = if i.sep == ":=@" { read_text(i) ?? fail bad_item("Cannot use complex JSON value types with --form/--multipart.") } else { i.value.clone() }
+                    form_text(raw)?
+                } else { i.value.clone() }
+                form.push((i.key.clone(), text.clone()))
+                if !i.sep.starts_with(":=") { parts.push(Part { name: i.key.clone(), value: text }) }
+            },
+        }
+    }
+    j.params = grouped(params)
+    j.form = grouped(form)
+    j.parts = grouped_parts(parts)
+    if files.len() == 0 { return }
+    if !as_json { j.has_files = true; return }
+    // `http url @file`: the file is the whole body.
+    let names: Vec<str> = []
+    for f in files { if !names.contains(f.name) { names.push(f.name.clone()) } }
+    let all = grouped_parts(files)
+    for n in 0..all.len() {
+        if all[n].name.len() > 0 { fail wrong("Invalid file fields (perhaps you meant --form?): ${std.text.join(names, ",")}") }
+        if n > 0 { fail wrong("Can't read request from multiple files") }
+    }
+    if j.has_data() { fail mixed() }
+    j.source = .File { path: all[0].path.clone() }
+    if !httpie.fields.has(j.headers, "Content-Type") && all[0].mime is .Some(m) { j.headers.push(httpie.fields.of("Content-Type", m)) }
+}
+
+fn mixed() -> httpie.args.Usage {
+    wrong("Request body (from stdin, --raw or a file) and request data (key=value) cannot be mixed. Pass --ignore-stdin to let key/value take priority. See https://httpie.io/docs#scripting for details.")
+}
+
+fn only_letters(s: str) -> bool {
+    for i in 0..s.len() { let l = s.byte(i) | 32; if l < 'a' || l > 'z' { return false } }
+    s.len() > 0
+}
+
+/// The part of a URL between `//` and the path.
+pub fn authority(url: str) -> str {
+    let from = (httpie.url.first(url, "://") ?? return "") + 3
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    url[from..end].clone()
+}
+
+/// The host in a URL, without port, user or brackets, in lower case.
+pub fn host_of(url: str) -> str {
+    let a = authority(url)
+    if httpie.url.last(a, "@") is .Some(at) { a = a[at + 1..].clone() }
+    if a.starts_with("[") { return std.text.lower(a[1..a.find("]") ?? a.len()].clone()) }
+    std.text.lower(a[..a.find(":") ?? a.len()].clone())
+}
+
+fn Job.find_auth(mut j: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { httpie.args.Usage, httpie.prompt.Stopped } {
+    let kind = j.args.auth_type.clone()
+    let given = j.args.auth.clone()
+    let user: Option<(str, Option<str>)> = .None
+    let raw: Option<str> = given.clone()
+    if given is .None && kind is .None {
+        let a = authority(j.url)
+        if httpie.url.last(a, "@") is .Some(at) {
+            let u = a[..at].clone()
+            let colon = u.find(":") ?? u.len()
+            let password = if colon < u.len() { u[colon + 1..].clone() } else { "" }
+            user = .Some((u[..colon].clone(), .Some(password.clone())))
+            raw = .Some("${u[..colon].clone()}:$password")
+        }
+    }
+    if user is .None && given is .None && kind is .None { return }
+    let k = kind ?? "basic"
+    j.auth_used = true
+    if k == "bearer" {
+        let token = raw ?? fail wrong("--auth required")
+        j.raw_auth = .Some(token.clone())
+        j.auth = .Some(httpie.auth.Auth { kind: k, user: token })
+        return
+    }
+    if user is .None && given is .None && !j.args.ignore_netrc {
+        if httpie.auth.from_netrc(host_of(j.url)) is .Some(n) {
+            raw = .Some("${n.0}:${n.1}")
+            user = .Some((n.0.clone(), .Some(n.1.clone())))
+        }
+    }
+    if user is .None { user = .Some(httpie.auth.split(given ?? fail wrong("--auth required"))) }
+    let (name, password) = user ?? return
+    if password is .None {
+        if j.args.ignore_stdin { fail wrong("Unable to prompt for passwords because --ignore-stdin is set.") }
+        let typed = httpie.prompt.ask("http: password for $name@${authority(j.url)}:: ")?
+        password = .Some(typed)
+    }
+    let p = password ?? ""
+    j.raw_auth = if name.len() > 0 && p.len() > 0 { .Some("$name:$p") } else { raw }
+    j.auth = .Some(httpie.auth.Auth { kind: k, user: name, password: p })
+}
+
+/// Applies every rule in the order the original does, since the first broken one is reported.
+/// `muted` is set once `--quiet` counts: mistakes found from then on are not printed.
+pub fn plan(move a: httpie.args.Args, move extras: Vec<str>, move t: httpie.say.Term, mut muted: bool) -> Job
+    needs { std.sys.Fs, std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { httpie.args.Usage, httpie.args.Crash, BadName, httpie.prompt.Stopped, std.sys.IoError } {
+    let has_stdin = !a.ignore_stdin && !t.stdin_tty
+    let has_input = has_stdin || a.raw is .Some(_)
+    httpie.args.apply_no_options(mut a, extras)?
+    let j = Job { args: a.clone(), term: t.clone() }
+
+    if a.offline { a.download = false; a.download_resume = false } else {
+        if a.download_resume && !a.download { fail wrong("--continue only works with --download") }
+        if a.download_resume && a.output_file is .None { fail wrong("--continue requires --output to be specified") }
+    }
+
+    if a.download {
+        if a.output_file is .Some(name) {
+            j.download_name = name.clone()
+            j.download_to = .Some(if name == "-" { 1 } else { std.os.into_raw(std.sys.Fs.open(name, .Append)?) })
+        } else if !t.stdout_tty { j.download_to = .Some(1); j.download_name = "<stdout>" }
+        j.out = 2
+        j.term.stdout_tty = t.stderr_tty
+    } else if a.output_file is .Some(name) {
+        j.out = if name == "-" { 1 } else { std.os.into_raw(std.sys.Fs.open(name, .ReadWriteCreateTrunc)?) }
+        j.out_is_file = true
+        j.term.stdout_tty = false
+    }
+    if a.quiet > 0 {
+        j.term.quiet = a.quiet
+        muted = true
+        if a.output_file is .None || a.download { j.out = -1 }
+    }
+
+    if a.verbose > 0 { a.all = true }
+    let show = if a.output_options is .Some(o) { o.clone() } else if a.verbose >= 2 { "HBhbm" } else if a.verbose == 1 { "HBhb" }
+        else if a.offline { "HB" } else if !j.term.stdout_tty { "b" } else { "hb" }
+    check_options(show, "--print")?
+    check_options(a.output_options_history ?? show, "--history-print")?
+    if a.download { show = std.text.replace(show, "b", "") }
+    j.show = show
+
+    let pretty = a.prettify ?? (if j.term.stdout_tty { "all" } else { "none" })
+    j.format = pretty == "all" || pretty == "format"
+    j.colors = pretty == "all" || pretty == "colors"
+    j.style = httpie.args.formats(a.format_options)?
+
+    let items = a.items.clone()
+    if a.method is .Some(m) {
+        if only_letters(m) { j.method = m.clone() } else {
+            let extra = httpie.items.parse(a.url) ?? fail httpie.args.Usage { why: "${httpie.args.repr(a.url)} is not a valid value", raised: "argparse.ArgumentTypeError" }
+            let all: Vec<httpie.items.Item> = [extra]
+            for i in items { all.push(i.clone()) }
+            items = all
+            a.url = m.clone()
+            let data = has_input
+            for i in items { if i.is_data() { data = true } }
+            j.method = if data { "POST" } else { "GET" }
+        }
+    } else { j.method = if has_input { "POST" } else { "GET" } }
+
+    j.args = a.clone()
+    j.read_items(items)?
+    let base = t.program[(if httpie.url.last(t.program, "/") is .Some(at) { at + 1 } else { 0 })..].clone()
+    j.url = httpie.url.expand(a.url, if base == "https" { "https" } else { a.default_scheme.clone() })
+    j.find_auth()?
+    if a.cert_key is .Some(k) && a.cert_key_pass is .None {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(k)?)
+        if text.contains("ENCRYPTED") {
+            let typed = httpie.prompt.ask("http: passphrase for $k: ")?
+            j.args.cert_key_pass = .Some(typed)
+        }
+    }
+    if a.raw is .Some(text) {
+        if has_stdin || j.has_data() || j.has_files { fail mixed() }
+        j.source = .Text { text: text.clone() }
+    } else if has_stdin {
+        if j.has_data() || j.has_files { fail mixed() }
+        j.source = .Stdin
+    }
+    if a.compress > 0 {
+        if a.chunked { fail wrong("cannot combine --compress and --chunked") }
+        if j.is_multipart() { fail wrong("cannot combine --compress and --multipart") }
+    }
+    j
+}
+
+fn check_options(value: str, option: str) fails { httpie.args.Usage } {
+    let unknown: Vec<str> = []
+    for c in value.chars() {
+        let s = ""
+        s.push_scalar(c)
+        if !"HBhbm".contains(s) && !unknown.contains(s) { unknown.push(s) }
+    }
+    if unknown.len() > 0 { fail wrong("Unknown output options: $option=${std.text.join(unknown, ",")}") }
+}

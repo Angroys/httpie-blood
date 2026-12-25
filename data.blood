@@ -1,0 +1,125 @@
+/// JSON documents that are changed and written back: the config and session files.
+namespace httpie.data
+
+pub enum Value {
+    /// A number, `true`, `false` or `null`, as written.
+    Raw { text: str }
+    Text { text: str }
+    List { items: Vec<Value> }
+    Map { entries: Vec<Entry> }
+}
+
+pub struct Entry { pub key: str, pub value: Value }
+
+pub fn null() -> Value { .Raw { text: "null" } }
+pub fn text(s: str) -> Value { .Text { text: s.clone() } }
+pub fn maybe(s: Option<str>) -> Value { if s is .Some(t) { text(t) } else { null() } }
+pub fn flag(b: bool) -> Value { .Raw { text: if b { "true" } else { "false" } } }
+
+pub fn parse(src: [u8]) -> Value fails { httpie.json.Bad } {
+    let nodes = httpie.json.parse(src)?
+    build(src, nodes, 0)
+}
+
+fn build(src: [u8], nodes: Vec<httpie.json.Node>, at: u64) -> Value {
+    let n = nodes[at]
+    if n.kind == '"' { return .Text { text: httpie.json.name_of(src, n) } }
+    if n.kind == '[' {
+        let items: Vec<Value> = []
+        let i = at + 1
+        while i < n.next.to_u64() { items.push(build(src, nodes, i)); i = after(nodes, i) }
+        return .List { items }
+    }
+    if n.kind == '{' {
+        let all: Value = .Map { entries: [] }
+        let i = at + 1
+        while i < n.next.to_u64() {
+            all.set(httpie.json.name_of(src, nodes[i]), build(src, nodes, i + 1))
+            i = after(nodes, i + 1)
+        }
+        return all
+    }
+    let raw = std.bytes.Bytes.new()
+    httpie.json.push_scalar_value(mut raw, src, n, true)
+    .Raw { text: raw.into_str_lossy() }
+}
+
+fn after(nodes: Vec<httpie.json.Node>, i: u64) -> u64 {
+    let n = nodes[i]
+    if n.kind == '{' || n.kind == '[' { n.next.to_u64() } else { i + 1 }
+}
+
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    if v is .Map { entries } { for e in entries { if e.key == key { return .Some(e.value.clone()) } } }
+    .None
+}
+
+pub fn Value.set(mut v: Value, key: str, value: Value) {
+    let all: Vec<Entry> = []
+    let done = false
+    if v is .Map { entries } {
+        for e in entries {
+            if e.key == key { all.push(Entry { key: key.clone(), value: value.clone() }); done = true } else { all.push(e.clone()) }
+        }
+    }
+    if !done { all.push(Entry { key: key.clone(), value: value.clone() }) }
+    v = .Map { entries: all }
+}
+
+pub fn Value.as_text(v: Value) -> Option<str> { if v is .Text { text } { .Some(text.clone()) } else { .None } }
+pub fn Value.is_null(v: Value) -> bool { if v is .Raw { text } { text == "null" } else { false } }
+/// What Python counts as true.
+pub fn Value.holds(v: Value) -> bool {
+    match v {
+        .Raw { text } => text != "null" && text != "false" && text != "0" && text != "0.0",
+        .Text { text } => text.len() > 0,
+        .List { items } => items.len() > 0,
+        .Map { entries } => entries.len() > 0,
+    }
+}
+
+/// Sorted keys, four spaces, ASCII only.
+pub fn Value.write(v: Value) -> str {
+    let out = ""
+    v.push(mut out, 0)
+    out
+}
+
+fn line(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("    ") }
+}
+
+fn Value.push(v: Value, mut out: str, depth: u64) {
+    match v {
+        .Raw { text } => out.push(text),
+        .Text { text } => out.push(httpie.json.quote(text)),
+        .List { items } => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                line(mut out, depth + 1)
+                items[i].push(mut out, depth + 1)
+            }
+            line(mut out, depth)
+            out.push("]")
+        },
+        .Map { entries } => {
+            if entries.len() == 0 { out.push("{}"); return }
+            let keys: Vec<str> = []
+            for e in entries { keys.push(e.key.clone()) }
+            keys.sort()
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                line(mut out, depth + 1)
+                out.push(httpie.json.quote(keys[i]))
+                out.push(": ")
+                for e in entries { if e.key == keys[i] { e.value.push(mut out, depth + 1) } }
+            }
+            line(mut out, depth)
+            out.push("}")
+        },
+    }
+}

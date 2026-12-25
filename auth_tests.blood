@@ -1,0 +1,26 @@
+namespace httpie.auth
+
+test "digest answers match RFC 7616" {
+    provide { std.sys.Host } {
+        let d = Digest {}
+        assert d.read("Digest realm=\"http-auth@example.org\", algorithm=MD5, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe\"")
+        let a = Auth { kind: "digest", user: "Mufasa", password: "Circle of Life" }
+        let got = d.answer(a, "GET", "/dir/index.html") ?? ""
+        // Without qop the answer is MD5(MD5(A1):nonce:MD5(A2)), which can be computed here.
+        let h1 = hash("MD5", "Mufasa:http-auth@example.org:Circle of Life")
+        let h2 = hash("MD5", "GET:/dir/index.html")
+        assert h1 == "3d78807defe7de2157e2b0b6573a855f" && h2 == "39aff3a2bab6126f332b942af96d3366"
+        assert got.contains("response=\"${hash("MD5", "$h1:7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v:$h2")}\"") && got.contains("opaque=\"FQhe\"")
+        assert d.read("Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=SHA-256")
+        assert (d.answer(a, "GET", "/") ?? "").contains("nc=00000001") && (d.answer(a, "GET", "/") ?? "").contains("nc=00000002")
+        assert !d.read("Basic realm=\"x\"")
+    }
+}
+
+test "credentials are split at the first colon" {
+    let (u, p) = split("me:a:b")
+    assert u == "me" && (p ?? "") == "a:b"
+    let (v, q) = split("me")
+    assert v == "me" && q is .None
+    assert basic("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+}

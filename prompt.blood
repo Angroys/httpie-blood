@@ -1,0 +1,63 @@
+/// Asks for a password on the terminal, even if standard input is something else, like Python's `getpass`.
+namespace httpie.prompt
+
+/// The user pressed Ctrl+C or Ctrl+D: the program ends without sending anything.
+pub struct Stopped {}
+
+/// Removes the last character.
+fn back(mut line: std.bytes.Bytes) {
+    let end = line.len()
+    if end == 0 { return }
+    end -= 1
+    while end > 0 && (line.view_of()[end] & 0xc0) == 0x80 { end -= 1 }
+    line.truncate(end)
+}
+
+/// Adds what was typed. True once the line is complete.
+pub fn typed(mut line: std.bytes.Bytes, keys: [u8]) -> bool fails { Stopped } {
+    for k in keys {
+        if k == '\r' || k == '\n' { return true }
+        if k == 3 { fail Stopped {} }
+        if k == 4 { if line.len() == 0 { fail Stopped {} }; continue }
+        if k == 8 || k == 0x7f { back(mut line); continue }
+        if k == 21 { line.clear(); continue }
+        line.push_byte(k)
+    }
+    false
+}
+
+fn read_line(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { Stopped } {
+    let line = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    while true {
+        keys.clear()
+        let n = std.sys.Fs.read_some(fd, mut keys) ?? 0
+        if n == 0 { if line.len() == 0 { fail Stopped {} }; break }
+        if typed(mut line, keys.view_of())? { break }
+    }
+    line.into_str_lossy()
+}
+
+pub fn ask(text: str) -> str needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } fails { Stopped } {
+    let opened = try std.sys.Fs.open("/dev/tty", .ReadWrite)
+    match opened {
+        .Ok(fd) => {
+            // From raw mode on nothing typed is shown, so that comes before the question.
+            let mode = try std.sys.Tty.raw_mode(fd)
+            let _ = try std.sys.Fs.write_all(fd, text)
+            let got = try read_line(fd)
+            if mode is .Ok(m) { let _ = try std.sys.Tty.restore(fd, m) }
+            let _ = try std.sys.Fs.write_all(fd, "\n")
+            std.sys.Fs.close_quiet(move fd)
+            match got { .Ok(line) => line, .Err(e) => fail e }
+        },
+        .Err(_) => {
+            // No terminal at all: the line comes from standard input.
+            httpie.say.err(text)
+            let fd = std.os.from_raw(0)
+            let got = try read_line(fd)
+            let _ = std.os.into_raw(move fd)
+            match got { .Ok(line) => line, .Err(e) => { httpie.say.err("\n"); fail e } }
+        },
+    }
+}

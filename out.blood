@@ -1,0 +1,62 @@
+/// Where output goes: a file descriptor, written in pieces and in the wanted charset.
+namespace httpie.out
+
+const PIECE: u64 = 65536
+
+pub struct Out {
+    /// -1 throws everything away.
+    raw: i32
+    charset: Option<httpie.charset.Charset> = .None
+    /// Why writing stopped, if it did.
+    pub failed: str = ""
+    /// Keeps the output instead, if set.
+    keeps: bool = false
+    kept: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Out.hold(mut o: Out) { o.keeps = true }
+
+pub fn Out.held(mut o: Out) -> std.bytes.Bytes {
+    let k = move o.kept
+    o.kept = std.bytes.Bytes.new()
+    o.keeps = false
+    k
+}
+
+pub fn to(raw: i32) -> Out { Out { raw } }
+
+/// Text from here on is UTF-8 and leaves in `c`.
+pub fn Out.encode_as(mut o: Out, c: httpie.charset.Charset) { o.charset = if c.is_utf8() { .None } else { .Some(c.clone()) } }
+
+pub fn Out.plain(mut o: Out) { o.charset = .None }
+
+pub fn Out.is_open(o: Out) -> bool { o.failed.len() == 0 }
+
+/// Writes bytes as they are.
+pub fn Out.bytes(mut o: Out, data: [u8]) needs { std.sys.Fs } {
+    if o.keeps { o.kept.push_bytes(data); return }
+    if o.raw < 0 || o.failed.len() > 0 || data.len() == 0 { return }
+    let fd = std.os.from_raw(o.raw)
+    let done = try std.sys.Fs.write_all(fd, data)
+    let _ = std.os.into_raw(move fd)
+    if done is .Err(e) { o.failed = "[Errno ${httpie.say.errno(e)}] ${e.kind.message()}" }
+}
+
+pub fn Out.text(mut o: Out, data: [u8]) needs { std.sys.Fs } {
+    if o.charset is .Some(c) {
+        let set = c.clone()
+        let coded = set.encode(data)
+        o.charset = .Some(set)
+        o.bytes(coded.view_of())
+        return
+    }
+    o.bytes(data)
+}
+
+/// Writes what `b` holds once there is enough of it, or at once if `all`.
+pub fn Out.drain(mut o: Out, mut b: std.bytes.Bytes, all: bool) needs { std.sys.Fs } {
+    // A charset with a mark at the start must see the whole text.
+    if b.len() == 0 || (!all && (b.len() < PIECE || o.charset is .Some(_))) { return }
+    o.text(b.view_of())
+    b.clear()
+}

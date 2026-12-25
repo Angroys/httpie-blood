@@ -1,0 +1,206 @@
+/// `--download`: file names, resuming and the progress display.
+namespace httpie.download
+
+pub struct Bad { pub why: str }
+
+/// The size of the whole file from a `Content-Range` header, checked against what was asked for.
+pub fn total(header: Option<str>, from: u64) -> u64 fails { Bad } {
+    let v = header ?? fail Bad { why: "ContentRangeError: Missing Content-Range" }
+    let shown = httpie.args.repr(v)
+    let format = "ContentRangeError: Invalid Content-Range format $shown"
+    if !v.starts_with("bytes ") { fail Bad { why: format } }
+    let rest = v[6..].clone()
+    let dash = rest.find("-") ?? fail Bad { why: format }
+    let slash = rest.find("/") ?? fail Bad { why: format }
+    if slash < dash { fail Bad { why: format } }
+    let first: u64 = std.num.parse_u64(rest[..dash].clone()) ?? fail Bad { why: format }
+    let last: u64 = std.num.parse_u64(rest[dash + 1..slash].clone()) ?? fail Bad { why: format }
+    let all: Option<u64> = .None
+    if rest[slash + 1..] != "*" { all = .Some(std.num.parse_u64(rest[slash + 1..].clone()) ?? fail Bad { why: format }) }
+    if first > last || (all is .Some(n) && n <= last) { fail Bad { why: "ContentRangeError: Invalid Content-Range returned: $shown" } }
+    if first != from || (all is .Some(n) && last + 1 != n) {
+        fail Bad { why: "ContentRangeError: Unexpected Content-Range returned ($shown) for the requested Range (\"bytes=$from-\")" }
+    }
+    last + 1
+}
+
+fn base(path: str) -> str { path[(if httpie.url.last(path, "/") is .Some(at) { at + 1 } else { 0 })..].clone() }
+
+/// The file name a `Content-Disposition` header suggests.
+fn from_header(header: str) -> Option<str> {
+    let at: u64 = 0
+    let plain: Option<str> = .None
+    let coded: Option<str> = .None
+    let quoted = false
+    let from: u64 = 0
+    while at <= header.len() {
+        if at < header.len() && header.byte(at) == '"' { quoted = !quoted }
+        if at < header.len() && header.byte(at) == '\\' && quoted { at += 2; continue }
+        if at == header.len() || (header.byte(at) == ';' && !quoted) {
+            let part = std.text.trim(header[from..at].clone())
+            from = at + 1
+            let eq = part.find("=") ?? part.len()
+            let name = std.text.lower(std.text.trim(part[..eq].clone()))
+            let value = if eq < part.len() { std.text.trim(part[eq + 1..].clone()) } else { "" }
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                value = std.text.replace(std.text.replace(value[1..value.len() - 1].clone(), "\\\\", "\\"), "\\\"", "\"")
+            }
+            if name == "filename" { plain = .Some(value) } else if name == "filename*" {
+                let one = value.find("'") ?? 0
+                let two = value.rfind("'") ?? 0
+                let raw = httpie.proxy.unescape(if two > 0 { value[two + 1..].clone() } else { value.clone() })
+                let set = httpie.charset.find(value[..one].clone())
+                coded = .Some(if set is .Some(c) && !c.is_utf8() { c.decode(raw).into_str_lossy() } else { raw })
+            }
+        }
+        at += 1
+    }
+    let name = coded ?? plain ?? return .None
+    let n = base(name)
+    while n.starts_with(".") { n = n[1..].clone() }
+    n = std.text.trim(n)
+    if n.len() == 0 { .None } else { .Some(n) }
+}
+
+fn from_url(url: httpie.url.Url, kind: Option<str>) -> str needs { std.sys.Fs } {
+    let path = url.path()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let name = if path.len() > 0 { base(path) } else { "index" }
+    if name.contains(".") { return name }
+    if kind is .Some(k) && k.len() > 0 {
+        let plain = k[..k.find(";") ?? k.len()].clone()
+        let ext: Option<str> = if plain == "text/plain" { .Some(".txt") } else { httpie.mime.extension(plain) }
+        if ext is .Some(e) { name.push(if e == ".htm" { ".html" } else { e.clone() }) }
+    }
+    name
+}
+
+/// Cuts at a character.
+fn cut(s: str, end: u64) -> str {
+    let e = std.num.min(end, s.len())
+    while e > 0 && e < s.len() && (s.byte(e) & 0xc0) == 0x80 { e -= 1 }
+    s[..e].clone()
+}
+
+fn trimmed(name: str, most: u64) -> str {
+    if name.len() <= most { return name.clone() }
+    let over = name.len() - most
+    let (stem, ext) = httpie.mime.split_ext(name)
+    if over >= stem.len() { return cut(name, most) }
+    "${cut(stem, stem.len() - over)}$ext"
+}
+
+/// A name for the reply's body that no file has yet.
+pub fn pick_name(url: httpie.url.Url, fields: Vec<httpie.fields.Field>) -> str needs { std.sys.Fs } {
+    let name: Option<str> = .None
+    if httpie.fields.get(fields, "Content-Disposition") is .Some(h) { name = from_header(h) }
+    let n = name ?? from_url(url, httpie.fields.get(fields, "Content-Type"))
+    let tries: u64 = 0
+    while true {
+        let suffix = if tries > 0 { "-$tries" } else { "" }
+        let one = "${trimmed(n, 255 - suffix.len())}$suffix"
+        if !(std.sys.Fs.exists(one) ?? false) { return one }
+        tries += 1
+    }
+    n
+}
+
+/// `1.5 MB`
+pub fn size_text(n: f64) -> str {
+    let units = ["kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"]
+    if n == 1.0 { return "1 byte" }
+    if n < 1000.0 { return "${httpie.args.float(n)} bytes" }
+    let unit: f64 = 1000.0
+    let at: u64 = 0
+    while at + 1 < units.len() && n >= unit * 1000.0 { unit *= 1000.0; at += 1 }
+    "${grouped(n / unit)} ${units[at]}"
+}
+
+fn grouped(v: f64) -> str { fixed(v, 1) }
+
+/// The number with this many decimals.
+fn fixed(v: f64, digits: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let n = (v * scale.to_f64()).round().to_u64()
+    let tail = "${n % scale}"
+    while tail.len() < digits { tail = "0$tail" }
+    "${n / scale}.$tail"
+}
+
+pub struct Progress {
+    /// -1 when nothing may be shown.
+    raw: i32
+    tty: bool
+    colors: i64
+    width: u64
+    name: str
+    size: Option<u64>
+    started: u64
+    from: u64
+    pub done: u64
+    drawn: u64 = 0
+    turn: u64 = 0
+}
+
+const SPIN: [str; 4] = ["-", "\\", "|", "/"]
+
+fn Progress.say(p: Progress, text: str) needs { std.sys.Fs } {
+    let o = httpie.out.to(p.raw)
+    o.bytes(text)
+}
+
+fn Progress.paint(p: Progress, code: str, text: str) -> str { if p.tty && p.colors != 0 { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+pub fn begin(t: httpie.say.Term, name: str, size: Option<u64>, from: u64) -> Progress needs { std.sys.Fs, std.sys.Clock } {
+    let p = Progress { raw: if t.quiet > 0 { -1 } else { 2 }, tty: t.stderr_tty, colors: t.colors, width: t.width, name: name.clone(), size, started: std.sys.Clock.now(), from, done: from }
+    if size is .Some(_) { p.say("${httpie.say.wrap("Downloading to $name", t.width)}\n") }
+    if p.tty { p.say("\u{1b}[?25l") }
+    p
+}
+
+pub fn Progress.add(mut p: Progress, n: u64) needs { std.sys.Fs, std.sys.Clock } {
+    p.done += n
+    if !p.tty || p.raw < 0 { return }
+    let now = std.sys.Clock.now()
+    if p.drawn > 0 && now - p.drawn < 100_000_000 { return }
+    p.drawn = now
+    p.turn += 1
+    let speed = (p.done - p.from).to_f64() / (std.num.max(now - p.started, 1).to_f64() / 1000000000.0)
+    if p.size is .Some(all) {
+        let share = if all > 0 { std.num.min(p.done, all) * 40 / all } else { 40 }
+        let bar = ""
+        let back = ""
+        for i in 0..40u64 { if i < share { bar.push("━") } else { back.push("━") } }
+        let left = if speed > 1.0 { ((all - std.num.min(all, p.done)).to_f64() / speed).to_u64() } else { 0 }
+        let clock = "${left / 3600}:${two(left / 60 % 60)}:${two(left % 60)}"
+        let percent = if all > 0 { p.done * 100 / all } else { 100 }
+        p.say("\r\u{1b}[2K[ ${p.paint("1;35", bar)}${p.paint("38;5;237", back)} ] ${p.paint("1;36", "$percent%")} ( ${p.paint("1;36", "${bytes_text(p.done)}/${bytes_text(all)}")} ) ${p.paint("1;33", clock)} ${p.paint("1;32", "${size_text(speed)}/s")}")
+    } else {
+        p.say("\r\u{1b}[2K${p.paint("32", SPIN[p.turn % 4])} ${p.paint("1;37", "Downloading to ${p.name}")} ${p.paint("1;36", "${bytes_text(p.done)}")}")
+    }
+}
+
+fn bytes_text(n: u64) -> str { if n != 1 && n < 1000 { "$n bytes" } else { size_text(n.to_f64()) } }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Ends the display. `ok` is false if something went wrong on the way.
+pub fn Progress.end(mut p: Progress, ok: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if p.tty { p.say("\r\u{1b}[2K\u{1b}[?25h") }
+    let spent = std.num.max(std.sys.Clock.now() - p.started, 1).to_f64() / 1000000000.0
+    if p.size is .None { p.say("${httpie.say.wrap("Downloading to ${p.name}", p.width)}\n") }
+    if p.size is .Some(_) && !p.tty { p.say("\n") }
+    if !ok { return }
+    let verb = "Done"
+    if p.size is .Some(n) && (p.done < n || p.done == p.from) { verb = "Interrupted" }
+    let whole = spent.to_u64()
+    let seconds = fixed(spent - (whole / 60 * 60).to_f64(), 5)
+    let time = if whole >= 3600 { "${whole / 3600}:${two(whole / 60 % 60)}:$seconds" } else { "${two(whole / 60)}:$seconds" }
+    p.say("${httpie.say.wrap("$verb. ${bytes_text(p.done)} in $time (${size_text(p.done.to_f64() / spent)}/s)", p.width)}\n")
+}
+
+pub fn Progress.missing(p: Progress) -> Option<str> {
+    if p.size is .Some(n) && n > 0 && n != p.done { return .Some("Incomplete download: size=$n; downloaded=${p.done}") }
+    .None
+}

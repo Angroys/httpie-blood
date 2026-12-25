@@ -1,0 +1,109 @@
+/// Where HTTPie keeps its files, and `config.json`.
+namespace httpie.config
+
+/// `why` is a whole message such as `invalid config file: …`.
+pub struct Broken {
+    pub why: str
+    /// Whether `why` already starts with the kind of error.
+    pub plain: bool = false
+}
+
+pub fn Broken.text(b: Broken) -> str { if b.plain { b.why.clone() } else { "ConfigFileError: ${b.why}" } }
+
+/// The path as Python's `Path` writes it: without `.` and doubled slashes.
+pub fn tidy(path: str) -> str {
+    let out = if path.starts_with("/") { "/" } else { "" }
+    let first = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push("/") }
+        out.push(part)
+        first = false
+    }
+    if out == "" { "." } else { out }
+}
+
+pub struct Config {
+    pub dir: str
+    pub default_options: Vec<str> = []
+    pub no_update_warnings: bool = false
+    pub plugins_dir: str = ""
+    pub version_file: str = ""
+}
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// `~` and `~/…` become the home folder.
+pub fn expand(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return home() }
+    if path.starts_with("~/") { return "${home()}${path[1..].clone()}" }
+    path.clone()
+}
+
+pub fn dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HTTPIE_CONFIG_DIR") is .Some(d) && d.len() > 0 { return clean(d) }
+    let old = "${home()}/.httpie"
+    if (std.sys.Fs.exists(old) ?? false) { return old }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(d) { return if d.len() > 0 { "${clean(d)}/httpie" } else { "httpie" } }
+    "${home()}/.config/httpie"
+}
+
+fn clean(d: str) -> str {
+    let end = d.len()
+    while end > 1 && d.byte(end - 1) == '/' { end -= 1 }
+    d[..end].clone()
+}
+
+/// The parsed file, or nothing if there is none. `kind` is `config` or `session`.
+pub fn read(kind: str, path: str) -> Option<httpie.data.Value> needs { std.sys.Fs } fails { Broken } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail Broken { why: "cannot read $kind file: [Errno ${httpie.say.errno(e)}] ${reason(e)}: ${httpie.args.repr(path)}" }
+        }
+    }
+    try { .Some(httpie.data.parse(raw)?) } catch { b => fail Broken { why: "invalid $kind file: ${b.describe(raw)} [$path]" } }
+}
+
+/// The text the system has for an error.
+pub fn reason(e: std.sys.IoError) -> str {
+    match httpie.say.errno(e) {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        13 => "Permission denied",
+        17 => "File exists",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        24 => "Too many open files",
+        28 => "No space left on device",
+        30 => "Read-only file system",
+        32 => "Broken pipe",
+        47 => "Address family not supported by protocol family",
+        49 => "Can't assign requested address",
+        50 => "Network is down",
+        51 => "Network is unreachable",
+        53 => "Software caused connection abort",
+        54 => "Connection reset by peer",
+        60 => "Operation timed out",
+        61 => "Connection refused",
+        63 => "File name too long",
+        64 => "Host is down",
+        65 => "No route to host",
+        66 => "Directory not empty",
+        _ => e.kind.message(),
+    }
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Broken } {
+    let d = dir()
+    let c = Config { dir: d.clone(), plugins_dir: "$d/plugins", version_file: "$d/version_info.json" }
+    let v = read("config", "$d/config.json")? ?? return c
+    if v.get("default_options") is .Some(list) && list is .List { items } {
+        for i in items { if i.as_text() is .Some(t) { c.default_options.push(t) } }
+    }
+    if v.get("disable_update_warnings") is .Some(x) { c.no_update_warnings = x.holds() }
+    if v.get("plugins_dir") is .Some(x) && x.as_text() is .Some(t) { c.plugins_dir = expand(t) }
+    if v.get("version_info_file") is .Some(x) && x.as_text() is .Some(t) { c.version_file = expand(t) }
+    c
+}
