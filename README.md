@@ -69,4 +69,4 @@ Memory is the peak. The program is one 2.1 MB file; HTTPie's virtual environment
 
 ## Credit and licence
 
-Part of the MOR project. The behaviour, option names and output format follow HTTPie by Jakub Roztocil and contributors, whose BSD 3-Clause licence is in [LICENSE](LICENSE) and also covers this program. This is an independent project, not made or endorsed by HTTPie.
+Part of the Mac on Blood project. The behaviour, option names and output format follow HTTPie by Jakub Roztocil and contributors, whose BSD 3-Clause licence is in [LICENSE](LICENSE) and also covers this program. This is an independent project, not made or endorsed by HTTPie.
