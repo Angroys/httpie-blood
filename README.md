@@ -1,8 +1,10 @@
-# httpie-blood
+# httpie-blood: an HTTPie alternative in Blood for command-line HTTP requests
 
-A command line HTTP client written in [Blood](https://github.com/anomalyco/blood), modelled on [HTTPie](https://github.com/httpie/cli). It takes the same request syntax and prints the same output for the features below, but starts in milliseconds and needs no Python.
+httpie-blood is an independent command-line HTTP client written in [Blood](https://github.com/anomalyco/blood) and modelled on [HTTPie](https://github.com/httpie/cli). It is for developers who want HTTPie's request syntax and formatted output without Python and with millisecond startup times. **Blood is pre-alpha** (built with 0.0.23), so expect rough edges and breaking changes, and this project is not made or endorsed by HTTPie. **Blood's TLS library has not been audited**, so do not rely on `https` here for passwords, tokens, or anything else that matters; use HTTPie or curl for those.
 
 **Blood is pre-alpha** (this was built with 0.0.23), so expect rough edges and breaking changes. **Blood's TLS library has not been audited.** Do not rely on `https` here for passwords, tokens or anything else that matters; use HTTPie or curl for those.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -70,3 +72,17 @@ Memory is the peak. The program is one 2.1 MB file; HTTPie's virtual environment
 ## Credit and licence
 
 Part of the Mac on Blood project. The behaviour, option names and output format follow HTTPie by Jakub Roztocil and contributors, whose BSD 3-Clause licence is in [LICENSE](LICENSE) and also covers this program. This is an independent project, not made or endorsed by HTTPie.
+
+## Questions
+
+### Can httpie-blood replace HTTPie for daily HTTP and HTTPS work?
+
+No, httpie-blood is built with pre-alpha Blood 0.0.23, is not made or endorsed by HTTPie, and Blood's TLS library has not been audited, so use HTTPie or curl for HTTPS requests with passwords, tokens, or other sensitive data. It is also missing sessions, --download, --output, --stream, --compress, --chunked, config files, plugins, digest authentication, .netrc, proxies, client certificates, --verify=no, HTTP/2, connection reuse across redirects, non-auto styles, and non-JSON syntax colours. Only TLS 1.3 is spoken, and https was only tried against a local server with a test certificate.
+
+### How fast is httpie-blood compared to HTTPie?
+
+In measurements by this project on a busy Apple silicon Mac against a local server (medians of 3 to 7 runs), a small formatted and coloured GET took 0.008 s and 3.1 MB peak memory versus 0.36 s and 52 MB for HTTPie 3.2.4. Formatting and colouring a 4 MB JSON response took 0.16 s and 97 MB versus 7.6 s and 177 MB, and the compiled binary is one 2.1 MB file compared to 26 MB for HTTPie's virtual environment without Python.
+
+### How closely does httpie-blood match HTTPie 3.2.4 syntax and output?
+
+In tests by this project against a local server, 146 of 154 command lines matched HTTPie 3.2.4 in output, messages, and exit codes across supported features like JSON fields, nested JSON, forms, redirects, auth, --offline, and --check-status. Notable differences include sending := fields in multipart forms, refusing a Transfer-Encoding header, not forwarding a custom Host header across redirects, and shorter network error messages.
